@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(typst *)",
+      "PowerShell(Expand-Archive *)",
+      "PowerShell($tmp = \"C:\\\\Users\\\\mateusz.marciniak\\\\.claude\\\\jobs\\\\7777eeda\\\\tmp\"; & \"$tmp\\\\typst\\\\typst-x86_64-pc-windows-msvc\\\\typst.exe\" compile \"$tmp\\\\facade_test.typ\" \"$tmp\\\\facade_test.pdf\")",
+      "PowerShell($tmp = \"C:\\\\Users\\\\mateusz.marciniak\\\\.claude\\\\jobs\\\\7777eeda\\\\tmp\"; & \"$tmp\\\\typst\\\\typst-x86_64-pc-windows-msvc\\\\typst.exe\" compile \"C:\\\\Users\\\\mateusz.marciniak\\\\Projects\\\\promptRemedy\\\\backend_architecture.typ\"; \"Exit code: $LASTEXITCODE\")",
+      "PowerShell($tmp = \"C:\\\\Users\\\\mateusz.marciniak\\\\.claude\\\\jobs\\\\7777eeda\\\\tmp\"; & \"$tmp\\\\typst\\\\typst-x86_64-pc-windows-msvc\\\\typst.exe\" compile \"C:\\\\Users\\\\mateusz.marciniak\\\\Projects\\\\promptRemedy\\\\backend_architecture.typ\"; \"Exit code: $LASTEXITCODE\"; Get-Item \"C:\\\\Users\\\\mateusz.marciniak\\\\Projects\\\\promptRemedy\\\\backend_architecture.pdf\" | Select-Object Name, Length, LastWriteTime)"
+    ]
+  }
+}
