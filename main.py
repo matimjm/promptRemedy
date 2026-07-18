@@ -19,6 +19,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from backend.bridge import UiBridge  # noqa: E402
+from backend.logging_redact import install_api_key_redact_filter  # noqa: E402
 from backend.providers import DEFAULT_PROFILE  # noqa: E402
 from backend.session import SessionController  # noqa: E402
 from backend.trigger import (  # noqa: E402
@@ -52,13 +53,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _apply_style() -> None:
-    """Prefer FluentWinUI3; fall back to Material."""
-    try:
-        QQuickStyle.setStyle("FluentWinUI3")
-        logger.info("QQuickStyle=FluentWinUI3")
-    except Exception:  # noqa: BLE001
-        QQuickStyle.setStyle("Material")
-        logger.warning("FluentWinUI3 unavailable; using Material")
+    """Prefer FluentWinUI3 with Material as the resolution fallback.
+
+    ``setStyle`` never raises for unknown styles, so a try/except is dead
+    code -- ``setFallbackStyle`` is the mechanism Qt actually consults when
+    the primary style is missing a control (or missing entirely).
+    """
+    QQuickStyle.setStyle("FluentWinUI3")
+    QQuickStyle.setFallbackStyle("Material")
+    logger.info("QQuickStyle=FluentWinUI3 (fallback=Material)")
 
 
 def apply_mica_backdrop(win_id: int) -> bool:
@@ -93,8 +96,8 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    from backend.logging_redact import install_api_key_redact_filter  # noqa: E402
-
+    # Must run after basicConfig so the filter lands on the root handler --
+    # propagated records from backend.* loggers bypass root-logger filters.
     install_api_key_redact_filter()
     _apply_style()
 

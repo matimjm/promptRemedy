@@ -111,22 +111,40 @@ def cursor_has_hot_child(
     *,
     sample_interval_s: float = _CPU_SAMPLE_INTERVAL_S,
 ) -> bool:
-    """True if any descendant of a Cursor root holds sustained CPU. Event-gated."""
+    """True if any descendant of a Cursor root holds sustained CPU. Event-gated.
+
+    All descendants are sampled over one shared interval (prime with
+    ``cpu_percent(None)``, sleep once, read again) instead of blocking
+    ``sample_interval_s`` per child -- an IDE with dozens of helper processes
+    is measured in ~100ms, not seconds.
+    """
+    children: list[psutil.Process] = []
     for root in root_pids:
         try:
             proc = psutil.Process(int(root))
+            children.extend(proc.children(recursive=True))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
+    if not children:
+        return False
+
+    primed: list[psutil.Process] = []
+    for child in children:
         try:
-            children = proc.children(recursive=True)
+            child.cpu_percent(interval=None)  # prime the per-process counter
+            primed.append(child)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-        for child in children:
-            try:
-                if child.cpu_percent(interval=sample_interval_s) >= cpu_pct:
-                    return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
+    if not primed:
+        return False
+
+    time.sleep(max(0.0, sample_interval_s))
+    for child in primed:
+        try:
+            if child.cpu_percent(interval=None) >= cpu_pct:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
     return False
 
 
@@ -150,9 +168,10 @@ class _SignalHandler(PatternMatchingEventHandler):
         self._sink = sink
 
     def on_any_event(self, event: FileSystemEvent) -> None:
+        # Directory-modified events fire for every child change and would
+        # double-count bursts; creates/moves/deletes still pass through.
         if getattr(event, "is_directory", False) and event.event_type == "modified":
-            # Directory modified noise is rarely useful; still forward creates/moves.
-            pass
+            return
         src = getattr(event, "src_path", None)
         if not src:
             return

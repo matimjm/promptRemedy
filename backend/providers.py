@@ -57,10 +57,18 @@ class DeploymentSpec:
     base_url: str | None = None
     cost_input: float = 0.0
     cost_output: float = 0.0
+    # True when the TOML declared an explicit cost table. A deployment with no
+    # declared cost must be treated as priced, otherwise the budget gate would
+    # wave through unpriced frontier traffic as "free".
+    cost_specified: bool = True
 
     @property
     def is_zero_cost(self) -> bool:
-        return self.cost_input <= 0.0 and self.cost_output <= 0.0
+        return (
+            self.cost_specified
+            and self.cost_input <= 0.0
+            and self.cost_output <= 0.0
+        )
 
 
 @dataclass(frozen=True)
@@ -141,6 +149,7 @@ def load_providers_config(path: Path | str) -> ProvidersConfig:
     for dep_id, body in deployments_raw.items():
         if not isinstance(body, dict):
             raise ProvidersError(f"deployment {dep_id!r} must be a table")
+        cost_specified = "cost" in body
         cost = body.get("cost") or {}
         if not isinstance(cost, dict):
             raise ProvidersError(f"deployment {dep_id!r} cost must be a table")
@@ -155,6 +164,7 @@ def load_providers_config(path: Path | str) -> ProvidersConfig:
                 ),
                 cost_input=float(cost.get("input", 0.0)),
                 cost_output=float(cost.get("output", 0.0)),
+                cost_specified=cost_specified,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ProvidersError(f"Invalid deployment {dep_id!r}: {exc}") from exc

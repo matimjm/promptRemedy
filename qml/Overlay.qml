@@ -90,6 +90,12 @@ ApplicationWindow {
             overlay.toastVisible = true
             toastTimer.restart()
         }
+        function onKeyStored(provider) {
+            overlay.toastText = provider + ": key saved"
+            overlay.toastColor = Theme.success
+            overlay.toastVisible = true
+            toastTimer.restart()
+        }
     }
 
     Timer {
@@ -137,7 +143,9 @@ ApplicationWindow {
             from: Number(sliderRow.def.min)
             to: Number(sliderRow.def.max)
             stepSize: Number(sliderRow.def.step)
-            value: Number(sliderRow.def.min)
+            value: sliderRow.def.default !== undefined
+                ? Number(sliderRow.def.default)
+                : Number(sliderRow.def.min)
             snapMode: Slider.SnapAlways
             Layout.fillWidth: true
             onPressedChanged: {
@@ -163,6 +171,10 @@ ApplicationWindow {
         property var question: ({})
         readonly property bool multi: !!(question && question.multi_select)
         property var selectedIds: []
+
+        // A new question must never inherit the previous question's picks:
+        // stale ids would let Confirm submit foreign option_ids.
+        onQuestionChanged: selectedIds = []
 
         background: Rectangle {
             radius: Theme.cardRadius
@@ -302,8 +314,8 @@ ApplicationWindow {
 
             Item {
                 Layout.alignment: Qt.AlignHCenter
-                width: 72
-                height: 72
+                Layout.preferredWidth: 72
+                Layout.preferredHeight: 72
 
                 BusyIndicator {
                     anchors.centerIn: parent
@@ -399,7 +411,9 @@ ApplicationWindow {
                 anchors.margins: 10
                 spacing: 8
                 Rectangle {
-                    width: 10; height: 10; radius: 5
+                    Layout.preferredWidth: 10
+                    Layout.preferredHeight: 10
+                    radius: 5
                     color: bridge.sessionPhase === "DONE"
                         ? (bridge.runStatusText === "succeeded" ? Theme.success : Theme.danger)
                         : Theme.accent
@@ -749,7 +763,7 @@ ApplicationWindow {
             State {
                 name: "capturing"
                 when: bridge.sessionPhase === "CAPTURING"
-                PropertyChanges { target: surface; border.color: Theme.accent }
+                PropertyChanges { surface.border.color: Theme.accent }
             },
             State {
                 name: "done"

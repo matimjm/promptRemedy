@@ -418,6 +418,10 @@ class DatabaseManager:
 
         try:
             conn.execute("PRAGMA journal_mode = WAL")
+            # NORMAL is the recommended WAL pairing: fsync at checkpoint, not
+            # per-commit. Consistency is preserved on app crash; only the very
+            # last commits may be lost on OS/power failure.
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA foreign_keys = ON")
             conn.row_factory = sqlite3.Row
             # Verify foreign_keys stuck.

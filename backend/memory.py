@@ -48,7 +48,7 @@ __all__ = [
     "RECENT_HORIZON",
     "RRF_K",
     "TRAIT_STATEMENT_TOKEN_CAP",
-    "MemoryError",
+    "MemoryStoreError",
     "MemoryManager",
     "cosine_topk",
     "estimate_tokens",
@@ -89,8 +89,13 @@ ZERO_SPEND_STATEMENT = (
 )
 
 
-class MemoryError(Exception):
-    """Raised when digest building or rule-lane consolidation fails."""
+class MemoryStoreError(Exception):
+    """Raised when digest building or rule-lane consolidation fails.
+
+    Deliberately not named ``MemoryError``: shadowing the builtin would let
+    ``except`` clauses in this module silently swallow real out-of-memory
+    conditions as store failures.
+    """
 
 
 def uuid7() -> str:
@@ -121,7 +126,7 @@ def pack_f32(vec: Sequence[float]) -> bytes:
 
 def unpack_f32(blob: bytes) -> list[float]:
     if len(blob) % 4 != 0:
-        raise MemoryError(f"embedding blob length {len(blob)} not divisible by 4")
+        raise MemoryStoreError(f"embedding blob length {len(blob)} not divisible by 4")
     n = len(blob) // 4
     return list(struct.unpack(f"<{n}f", blob))
 
@@ -317,7 +322,7 @@ class MemoryManager:
     ) -> SessionDigest:
         """Digest + rule lane + session close in one transaction."""
         if not session_id or not project_id or not run_id:
-            raise MemoryError("session_id, project_id, and run_id are required")
+            raise MemoryStoreError("session_id, project_id, and run_id are required")
 
         try:
             with self._db.connection() as conn:
@@ -347,10 +352,10 @@ class MemoryManager:
                     (ended, session_id),
                 )
                 conn.commit()
-        except MemoryError:
+        except MemoryStoreError:
             raise
         except sqlite3.Error as exc:
-            raise MemoryError(f"finalize_session failed: {exc}") from exc
+            raise MemoryStoreError(f"finalize_session failed: {exc}") from exc
 
         self.enqueue_embed(digest.digest_id)
         self.schedule_embed_drain()
@@ -416,7 +421,7 @@ class MemoryManager:
     def get_active_epoch(self, project_id: str) -> EpochSummary | None:
         """Return the non-superseded epoch for ``project_id``, if any."""
         if not project_id:
-            raise MemoryError("project_id is required")
+            raise MemoryStoreError("project_id is required")
         with self._db.connection() as conn:
             row = conn.execute(
                 """
@@ -452,7 +457,7 @@ class MemoryManager:
     ) -> int | None:
         """Every DISTILL_EVERY_N digests: LLM → reflection-origin traits."""
         if not project_id:
-            raise MemoryError("project_id is required")
+            raise MemoryStoreError("project_id is required")
         gw = gateway if gateway is not None else self._gateway
         fw = firewall if firewall is not None else self._firewall
         if gw is None or fw is None:
@@ -641,7 +646,7 @@ class MemoryManager:
     ) -> EpochSummary | None:
         """Fold oldest uncovered digests into a new epoch when past horizon."""
         if not project_id:
-            raise MemoryError("project_id is required")
+            raise MemoryStoreError("project_id is required")
         gw = gateway if gateway is not None else self._gateway
         fw = firewall if firewall is not None else self._firewall
         if gw is None or fw is None:
@@ -814,7 +819,7 @@ class MemoryManager:
     def enqueue_embed(self, digest_id: str) -> None:
         """Idempotent pending embed job for ``digest_id``."""
         if not digest_id:
-            raise MemoryError("digest_id is required")
+            raise MemoryStoreError("digest_id is required")
         now = _utc_now()
         with self._db.connection() as conn:
             existing = conn.execute(
@@ -942,10 +947,10 @@ class MemoryManager:
                     )
                     vectors = gw.embed([summary], run_id=run_id)
                     if not vectors:
-                        raise MemoryError("embed returned empty vectors")
+                        raise MemoryStoreError("embed returned empty vectors")
                     blob = pack_f32(vectors[0])
                     if len(vectors[0]) != dims:
-                        raise MemoryError(
+                        raise MemoryStoreError(
                             f"embed dims {len(vectors[0])} != configured {dims}"
                         )
                     done_at = _utc_now()
@@ -1056,7 +1061,7 @@ class MemoryManager:
             (run_id,),
         ).fetchone()
         if run is None:
-            raise MemoryError(f"llm_runs row missing for run_id={run_id}")
+            raise MemoryStoreError(f"llm_runs row missing for run_id={run_id}")
 
         digest_body = {
             "session_id": session_id,
@@ -1430,7 +1435,7 @@ class MemoryManager:
     ) -> list[TraitItem]:
         """Always-load tier: top active traits by effective confidence."""
         if not project_id:
-            raise MemoryError("project_id is required")
+            raise MemoryStoreError("project_id is required")
         with self._db.connection() as conn:
             rows = conn.execute(
                 """
@@ -1476,7 +1481,7 @@ class MemoryManager:
     ) -> list[EpisodeItem]:
         """Query-conditioned digests via BM25 (+ optional RRF with vectors)."""
         if not project_id:
-            raise MemoryError("project_id is required")
+            raise MemoryStoreError("project_id is required")
         limit = max(0, limit)
         q = (query or "").strip()
         with self._db.connection() as conn:
@@ -1605,7 +1610,12 @@ class MemoryManager:
         *,
         cutoff: str | None = None,
     ) -> list[str]:
-        fts_query = query.replace('"', '""')
+        # Quote each term as an FTS5 phrase so user punctuation (-, *, NEAR,
+        # parentheses) is matched literally instead of raising syntax errors.
+        terms = re.findall(r"[^\s\"']+", query)
+        if not terms:
+            return []
+        fts_query = " ".join('"{}"'.format(t.replace('"', '""')) for t in terms)
         try:
             if cutoff:
                 rows = conn.execute(
@@ -1697,7 +1707,7 @@ class MemoryManager:
         for row in rows:
             try:
                 id_to_vec[str(row["digest_id"])] = unpack_f32(bytes(row["embedding"]))
-            except MemoryError:
+            except MemoryStoreError:
                 logger.warning(
                     "Skipping corrupt embedding digest_id=%s", row["digest_id"]
                 )
@@ -1804,7 +1814,7 @@ def _trim_memory_budget(
         return _bundle_token_estimate(traits, episodes, epoch_summary)
 
     # Soft class caps first.
-    while epoch_summary and estimate_tokens(epoch_summary) > epoch_cap:
+    if epoch_summary and estimate_tokens(epoch_summary) > epoch_cap:
         epoch_summary = None
     while episodes and sum(estimate_tokens(e.summary) for e in episodes) > episodes_cap:
         # Drop lowest relevance.

@@ -96,13 +96,15 @@ class SessionError(Exception):
 
 def _slider_row_for_qml(payload: dict[str, Any]) -> dict[str, Any]:
     """Map orchestrator slider payload to Overlay catalog keys."""
+    min_value = float(payload.get("min_value", payload.get("min", 0)))
     return {
         "sliderKey": str(payload.get("slider_key") or payload.get("item_id") or ""),
         "label": str(payload.get("label") or ""),
-        "min": float(payload.get("min_value", payload.get("min", 0))),
+        "min": min_value,
         "max": float(payload.get("max_value", payload.get("max", 100))),
         "step": float(payload.get("step", 1)),
         "unit": payload.get("unit") or "",
+        "default": float(payload.get("default_value", payload.get("default", min_value))),
         "category": payload.get("category") or "",
     }
 
@@ -326,6 +328,7 @@ class SessionController(QObject):
             assembled=assembled,
             token_budget=token_budget,
         )
+
     @Slot(str)
     def on_wait_started(self, workspace: str) -> None:
         """Ignite a wait session for ``workspace`` (one at a time)."""

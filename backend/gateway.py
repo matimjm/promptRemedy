@@ -2,6 +2,12 @@
 
 ``GatewayService`` is the sole component allowed to open network connections for
 optimizer-owned LLM calls. Wait-session questionnaire traffic stays offline.
+
+Concurrency contract: no lock is ever held across network I/O or sleeps. The
+instance lock guards only configuration snapshots (providers/profile) and the
+auth-block set; :class:`CooldownLedger` is internally synchronized. Multiple
+worker threads (dispatch, embed drain, reflection) may call into the gateway
+concurrently without serializing each other's network time.
 """
 
 from __future__ import annotations
@@ -57,6 +63,11 @@ _RATE_LIMIT_MAX_RETRIES = 2
 _RETRY_AFTER_SLEEP_CAP_S = 20.0
 _BACKOFF_BASE_S = 1.0
 _BACKOFF_CAP_S = 20.0
+
+# Models already registered with litellm's zero-cost price override; guarded so
+# the registration runs once per process instead of once per completion.
+_ZERO_COST_REGISTERED: set[str] = set()
+_ZERO_COST_REGISTER_LOCK = threading.Lock()
 
 
 class NetworkPolicy(str, Enum):
@@ -131,9 +142,12 @@ class GatewayInvalidRequestError(GatewayError):
 
 @dataclass
 class CooldownLedger:
-    """In-memory deployment_id → expiry (monotonic) map."""
+    """Thread-safe deployment_id → expiry (monotonic) map."""
 
     _until: dict[str, float] = field(default_factory=dict)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     def mark(
         self,
@@ -144,26 +158,29 @@ class CooldownLedger:
     ) -> None:
         t = time.monotonic() if now is None else now
         expiry = t + max(0.0, float(seconds))
-        prev = self._until.get(deployment_id)
-        if prev is None or expiry > prev:
-            self._until[deployment_id] = expiry
+        with self._lock:
+            prev = self._until.get(deployment_id)
+            if prev is None or expiry > prev:
+                self._until[deployment_id] = expiry
 
     def is_cooling(
         self, deployment_id: str, *, now: float | None = None
     ) -> bool:
         t = time.monotonic() if now is None else now
-        expiry = self._until.get(deployment_id)
-        if expiry is None:
-            return False
-        if t >= expiry:
-            del self._until[deployment_id]
-            return False
-        return True
+        with self._lock:
+            expiry = self._until.get(deployment_id)
+            if expiry is None:
+                return False
+            if t >= expiry:
+                del self._until[deployment_id]
+                return False
+            return True
 
     def clear_expired(self, *, now: float | None = None) -> None:
         t = time.monotonic() if now is None else now
-        for dep_id in [k for k, exp in self._until.items() if t >= exp]:
-            del self._until[dep_id]
+        with self._lock:
+            for dep_id in [k for k, exp in self._until.items() if t >= exp]:
+                del self._until[dep_id]
 
 
 @dataclass(frozen=True)
@@ -264,18 +281,40 @@ class GatewayService:
 
     @property
     def profile_name(self) -> str:
-        return self._profile_name
+        with self._lock:
+            return self._profile_name
 
     def set_profile(self, name: str) -> None:
-        if self._providers is not None:
-            # Validate early.
-            self._providers.profile(name)
-        self._profile_name = name
+        with self._lock:
+            if self._providers is not None:
+                # Validate early.
+                self._providers.profile(name)
+            self._profile_name = name
         logger.info("Gateway active profile=%s", name)
 
     def set_providers(self, providers: ProvidersConfig) -> None:
-        self._providers = providers
-        self._providers.profile(self._profile_name)
+        with self._lock:
+            self._providers = providers
+            self._providers.profile(self._profile_name)
+
+    def _snapshot_config(
+        self, profile_name: str | None
+    ) -> tuple[ProvidersConfig, str]:
+        """Copy the provider config refs under lock for one dispatch."""
+        with self._lock:
+            providers = self._providers
+            name = profile_name or self._profile_name
+        if providers is None:
+            raise GatewayError("ProvidersConfig is not configured on GatewayService")
+        return providers, name
+
+    def _is_auth_blocked(self, provider: str) -> bool:
+        with self._lock:
+            return provider in self._auth_blocked
+
+    def _add_auth_block(self, provider: str) -> None:
+        with self._lock:
+            self._auth_blocked.add(provider)
 
     def network_policy_gate(self, run_id: str) -> None:
         """First gate on every request: LOCKDOWN raises before any network I/O."""
@@ -363,89 +402,86 @@ class GatewayService:
         profile_name: str | None = None,
     ) -> CompletionResult:
         """Dispatch scrubbed text through the active provider profile."""
-        with self._lock:
-            self.assert_ready_to_dispatch(artifact, run_id)
-            if self._providers is None:
-                raise GatewayError("ProvidersConfig is not configured on GatewayService")
+        self.assert_ready_to_dispatch(artifact, run_id)
+        providers, active_profile = self._snapshot_config(profile_name)
+        profile = providers.profile(active_profile)
+        eligible = self.budget_gate(run_id, project_id, profile.deployments)
 
-            profile = self._providers.profile(profile_name or self._profile_name)
-            eligible = self.budget_gate(run_id, project_id, profile.deployments)
+        chat_messages = messages or [
+            {"role": "user", "content": artifact.text},
+        ]
 
-            chat_messages = messages or [
-                {"role": "user", "content": artifact.text},
-            ]
-
-            last_error: Exception | None = None
-            for index, dep in enumerate(eligible):
-                if self._cooldown.is_cooling(dep.deployment_id):
-                    logger.debug(
-                        "Skipping cooling deployment=%s", dep.deployment_id
-                    )
-                    continue
-                if dep.provider in self._auth_blocked:
-                    logger.debug(
-                        "Skipping auth-blocked provider=%s deployment=%s",
-                        dep.provider,
-                        dep.deployment_id,
-                    )
-                    continue
-
-                api_key = self._resolve_api_key(dep.provider)
-                if not api_key:
-                    self._record_attempt(
-                        run_id=run_id,
-                        deployment_id=dep.deployment_id,
-                        fallback_index=index,
-                        outcome="auth_failed",
-                    )
-                    self._auth_blocked.add(dep.provider)
-                    logger.info(
-                        "No keyring credential for provider=%s; skipping %s",
-                        dep.provider,
-                        dep.deployment_id,
-                    )
-                    continue
-
-                try:
-                    result = self._try_deployment(
-                        dep,
-                        run_id=run_id,
-                        fallback_index=index,
-                        messages=chat_messages,
-                        api_key=api_key,
-                    )
-                except GatewayInvalidRequestError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 — mapped per attempt
-                    last_error = exc
-                    logger.warning(
-                        "Deployment %s failed: %s",
-                        dep.deployment_id,
-                        exc,
-                    )
-                    continue
-
-                if update_run:
-                    self._update_run_success(
-                        run_id,
-                        provider=result.provider,
-                        model=result.model,
-                    )
-                logger.info(
-                    "Gateway delivered run_id=%s deployment=%s latency_ms=%d",
-                    run_id,
-                    result.deployment_id,
-                    result.latency_ms,
+        last_error: Exception | None = None
+        for index, dep in enumerate(eligible):
+            if self._cooldown.is_cooling(dep.deployment_id):
+                logger.debug(
+                    "Skipping cooling deployment=%s", dep.deployment_id
                 )
-                return result
+                continue
+            if self._is_auth_blocked(dep.provider):
+                logger.debug(
+                    "Skipping auth-blocked provider=%s deployment=%s",
+                    dep.provider,
+                    dep.deployment_id,
+                )
+                continue
 
-            raise GatewayExhaustedError(
+            api_key = self._resolve_api_key(dep.provider)
+            if not api_key:
+                self._record_attempt(
+                    run_id=run_id,
+                    deployment_id=dep.deployment_id,
+                    fallback_index=index,
+                    outcome="auth_failed",
+                )
+                self._add_auth_block(dep.provider)
+                logger.info(
+                    "No keyring credential for provider=%s; skipping %s",
+                    dep.provider,
+                    dep.deployment_id,
+                )
+                continue
+
+            try:
+                result = self._try_deployment(
+                    dep,
+                    run_id=run_id,
+                    fallback_index=index,
+                    messages=chat_messages,
+                    api_key=api_key,
+                )
+            except GatewayInvalidRequestError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — mapped per attempt
+                last_error = exc
+                logger.warning(
+                    "Deployment %s failed: %s",
+                    dep.deployment_id,
+                    exc,
+                )
+                continue
+
+            if update_run:
+                self._update_run_success(
+                    run_id,
+                    provider=result.provider,
+                    model=result.model,
+                )
+            logger.info(
+                "Gateway delivered run_id=%s deployment=%s latency_ms=%d",
                 run_id,
-                message=(
-                    f"All gateway deployments exhausted for run_id={run_id}"
-                    + (f": {last_error}" if last_error else "")
-                ),
+                result.deployment_id,
+                result.latency_ms,
             )
+            return result
+
+        raise GatewayExhaustedError(
+            run_id,
+            message=(
+                f"All gateway deployments exhausted for run_id={run_id}"
+                + (f": {last_error}" if last_error else "")
+            ),
+        )
 
     def embed(self, texts: Sequence[str], *, run_id: str) -> list[list[float]]:
         """Embed texts via the configured embedding deployment (policy gate only)."""
@@ -455,53 +491,50 @@ class GatewayService:
         if not cleaned:
             raise GatewayError("embed requires at least one text")
 
-        with self._lock:
-            self.network_policy_gate(run_id)
-            if self._providers is None:
-                raise GatewayError("ProvidersConfig is not configured on GatewayService")
+        self.network_policy_gate(run_id)
+        providers, _ = self._snapshot_config(None)
+        dep = providers.embedding_deployment()
+        dims = int(providers.embedding.dimensions)
+        api_key = self._resolve_api_key(dep.provider)
+        if not api_key:
+            self._record_attempt(
+                run_id=run_id,
+                deployment_id=dep.deployment_id,
+                fallback_index=0,
+                outcome="auth_failed",
+            )
+            raise GatewayError(
+                f"No keyring credential for embedding provider={dep.provider}"
+            )
 
-            dep = self._providers.embedding_deployment()
-            dims = int(self._providers.embedding.dimensions)
-            api_key = self._resolve_api_key(dep.provider)
-            if not api_key:
-                self._record_attempt(
-                    run_id=run_id,
-                    deployment_id=dep.deployment_id,
-                    fallback_index=0,
-                    outcome="auth_failed",
-                )
-                raise GatewayError(
-                    f"No keyring credential for embedding provider={dep.provider}"
-                )
-
-            started = time.perf_counter()
-            try:
-                vectors = self._litellm_embedding(dep, cleaned, api_key, dims)
-                latency_ms = int((time.perf_counter() - started) * 1000)
-                self._record_attempt(
-                    run_id=run_id,
-                    deployment_id=dep.deployment_id,
-                    fallback_index=0,
-                    outcome="delivered",
-                    latency_ms=latency_ms,
-                    tokens_in=sum(len(t) for t in cleaned) // 4,
-                    tokens_out=0,
-                    cost_usd=0.0,
-                    http_status=200,
-                )
-                return vectors
-            except Exception as exc:
-                latency_ms = int((time.perf_counter() - started) * 1000)
-                outcome, http_status = _map_litellm_error(exc)
-                self._record_attempt(
-                    run_id=run_id,
-                    deployment_id=dep.deployment_id,
-                    fallback_index=0,
-                    outcome=outcome,
-                    latency_ms=latency_ms,
-                    http_status=http_status,
-                )
-                raise
+        started = time.perf_counter()
+        try:
+            vectors = self._litellm_embedding(dep, cleaned, api_key, dims)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            self._record_attempt(
+                run_id=run_id,
+                deployment_id=dep.deployment_id,
+                fallback_index=0,
+                outcome="delivered",
+                latency_ms=latency_ms,
+                tokens_in=sum(len(t) for t in cleaned) // 4,
+                tokens_out=0,
+                cost_usd=0.0,
+                http_status=200,
+            )
+            return vectors
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            outcome, http_status = _map_litellm_error(exc)
+            self._record_attempt(
+                run_id=run_id,
+                deployment_id=dep.deployment_id,
+                fallback_index=0,
+                outcome=outcome,
+                latency_ms=latency_ms,
+                http_status=http_status,
+            )
+            raise
 
     def _litellm_embedding(
         self,
@@ -676,7 +709,7 @@ class GatewayService:
                 dep.deployment_id,
             )
         elif outcome == "auth_failed":
-            self._auth_blocked.add(dep.provider)
+            self._add_auth_block(dep.provider)
             logger.warning(
                 "Auth-blocked provider=%s after deployment=%s",
                 dep.provider,
@@ -708,6 +741,23 @@ class GatewayService:
             kwargs["api_base"] = dep.base_url
         # Free-tier price overrides keep SUM(cost_usd) at zero for zero-cost deps.
         if dep.is_zero_cost:
+            self._register_zero_cost_model(litellm, dep)
+        try:
+            return litellm.completion(**kwargs)
+        except Exception as exc:
+            # Fall back when litellm imports but provider transforms are broken.
+            if "No module named 'litellm" in str(exc) or isinstance(
+                exc, ModuleNotFoundError
+            ):
+                logger.warning("litellm runtime error; HTTP fallback: %s", exc)
+                return self._openai_compatible_completion(dep, messages, api_key)
+            raise
+
+    @staticmethod
+    def _register_zero_cost_model(litellm: Any, dep: DeploymentSpec) -> None:
+        with _ZERO_COST_REGISTER_LOCK:
+            if dep.model in _ZERO_COST_REGISTERED:
+                return
             try:
                 litellm.register_model(
                     {
@@ -720,18 +770,9 @@ class GatewayService:
                         }
                     }
                 )
+                _ZERO_COST_REGISTERED.add(dep.model)
             except Exception:  # noqa: BLE001
                 logger.debug("litellm.register_model skipped for %s", dep.model)
-        try:
-            return litellm.completion(**kwargs)
-        except Exception as exc:
-            # Fall back when litellm imports but provider transforms are broken.
-            if "No module named 'litellm" in str(exc) or isinstance(
-                exc, ModuleNotFoundError
-            ):
-                logger.warning("litellm runtime error; HTTP fallback: %s", exc)
-                return self._openai_compatible_completion(dep, messages, api_key)
-            raise
 
     def _openai_compatible_completion(
         self,
@@ -743,6 +784,7 @@ class GatewayService:
         import httpx
 
         base, model = _openai_compatible_endpoint(dep)
+        url = f"{base.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -750,15 +792,6 @@ class GatewayService:
         if dep.provider == "openrouter":
             headers["HTTP-Referer"] = "https://github.com/wait-time-optimizer"
             headers["X-Title"] = "Wait-Time Optimizer"
-        if dep.provider == "google":
-            # Gemini OpenAI-compatible endpoint uses query key or Bearer.
-            url = f"{base}/chat/completions"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            }
-        else:
-            url = f"{base.rstrip('/')}/chat/completions"
 
         payload = {"model": model, "messages": messages}
         with httpx.Client(timeout=_COMPLETION_TIMEOUT_S) as client:
@@ -779,23 +812,34 @@ class GatewayService:
         tokens_in: int,
         tokens_out: int,
     ) -> float:
+        """Cost for the budget ledger: litellm pricing, else declared TOML rates.
+
+        Never returns 0 for a priced deployment when token counts are known --
+        an undercounted ledger would let spend sail past the monthly ceiling.
+        """
         if dep.is_zero_cost:
             return 0.0
         try:
             import litellm
 
-            cost = litellm.completion_cost(completion_response=response)
-            return float(cost or 0.0)
+            cost = float(litellm.completion_cost(completion_response=response) or 0.0)
+            if cost > 0.0:
+                return cost
         except Exception:  # noqa: BLE001
-            # Fallback from toml rates (per-token approximations unused; treat as 0).
             logger.debug(
-                "completion_cost unavailable; tokens_in=%d tokens_out=%d",
-                tokens_in,
-                tokens_out,
+                "litellm completion_cost unavailable for %s", dep.deployment_id
             )
-            return 0.0
+        return max(
+            0.0,
+            dep.cost_input * float(tokens_in) + dep.cost_output * float(tokens_out),
+        )
 
     def _resolve_api_key(self, provider: str) -> str | None:
+        """Fetch the provider secret from the OS keyring.
+
+        The secret stays in transient memory: it is passed to the HTTP client
+        and never persisted, logged, or attached to exception messages.
+        """
         try:
             secret = keyring.get_password(keyring_service_name(), provider)
         except Exception:  # noqa: BLE001
@@ -806,7 +850,11 @@ class GatewayService:
         return str(secret)
 
     def validate_api_key(self, provider: str, key: str) -> None:
-        """Cheap authenticated models-list ping; does not write the keyring."""
+        """Cheap authenticated models-list ping; does not write the keyring.
+
+        All providers authenticate via request headers -- never URL query
+        parameters, which leak into proxy logs and exception strings.
+        """
         from .providers import BYOK_PROVIDERS
 
         name = str(provider or "").strip().lower()
@@ -842,12 +890,14 @@ class GatewayService:
                 else:  # google
                     resp = client.get(
                         "https://generativelanguage.googleapis.com/v1beta/models",
-                        params={"key": cleaned},
+                        headers={"x-goog-api-key": cleaned},
                     )
         except httpx.TimeoutException as exc:
             raise GatewayError(f"Validation timed out for {name}") from exc
         except httpx.HTTPError as exc:
-            raise GatewayError(f"Validation network error for {name}: {exc}") from exc
+            raise GatewayError(
+                f"Validation network error for {name}: {type(exc).__name__}"
+            ) from exc
 
         if resp.status_code in (401, 403):
             raise GatewayError(f"Invalid API key for {name} (HTTP {resp.status_code})")
@@ -1173,20 +1223,35 @@ def _parse_embeddings(response: Any, *, expected_dims: int) -> list[list[float]]
 
 
 def _parse_completion(response: Any) -> tuple[str, int, int]:
-    text = ""
+    """Extract (text, tokens_in, tokens_out) from a chat completion response.
+
+    Tolerates dict- and object-shaped responses; raises :class:`GatewayError`
+    when no message content can be located instead of passing provider debris
+    downstream as if it were model output.
+    """
+    text: str | None = None
     try:
         if isinstance(response, dict):
             choices = response.get("choices") or []
-            message = (choices[0] or {}).get("message") or {}
-            text = str(message.get("content") or "")
+            if choices:
+                message = (choices[0] or {}).get("message") or {}
+                content = message.get("content")
+                if content is not None:
+                    text = str(content)
         else:
-            choices = getattr(response, "choices", None) or response["choices"]
-            message = choices[0].message
-            text = str(
-                getattr(message, "content", None) or message.get("content") or ""
-            )
-    except Exception:  # noqa: BLE001
-        text = str(response)
+            choices = getattr(response, "choices", None)
+            if choices:
+                message = choices[0].message
+                content = getattr(message, "content", None)
+                if content is None and hasattr(message, "get"):
+                    content = message.get("content")
+                if content is not None:
+                    text = str(content)
+    except Exception:  # noqa: BLE001 — treated as an unparseable response below
+        text = None
+    if text is None:
+        raise GatewayError("Completion response contained no message content")
+
     tokens_in = 0
     tokens_out = 0
     try:
@@ -1195,20 +1260,13 @@ def _parse_completion(response: Any) -> tuple[str, int, int]:
             tokens_in = int(usage.get("prompt_tokens") or 0)
             tokens_out = int(usage.get("completion_tokens") or 0)
         else:
-            usage = getattr(response, "usage", None) or response.get("usage")
+            usage = getattr(response, "usage", None)
             if usage is not None:
-                tokens_in = int(
-                    getattr(usage, "prompt_tokens", None)
-                    or usage.get("prompt_tokens")
-                    or 0
-                )
-                tokens_out = int(
-                    getattr(usage, "completion_tokens", None)
-                    or usage.get("completion_tokens")
-                    or 0
-                )
-    except Exception:  # noqa: BLE001
-        pass
+                tokens_in = int(getattr(usage, "prompt_tokens", 0) or 0)
+                tokens_out = int(getattr(usage, "completion_tokens", 0) or 0)
+    except Exception:  # noqa: BLE001 — usage is best-effort metadata
+        tokens_in = 0
+        tokens_out = 0
     return text, tokens_in, tokens_out
 
 

@@ -25,20 +25,25 @@ model = "gemini/gemini-embedding-001"
 rpm_cap = 30
 cost = { input = 0.0, output = 0.0 }
 
+# Frontier deployments carry explicit per-token USD rates so the budget gate
+# and the cost ledger stay correct even when LiteLLM pricing is unavailable.
 [deployments.anthropic-frontier]
 provider = "anthropic"
 model = "claude-sonnet-4-20250514"
 rpm_cap = 30
+cost = { input = 3.0e-6, output = 1.5e-5 }
 
 [deployments.openai-frontier]
 provider = "openai"
 model = "gpt-4o"
 rpm_cap = 30
+cost = { input = 2.5e-6, output = 1.0e-5 }
 
 [deployments.google-frontier]
 provider = "google"
 model = "gemini/gemini-2.5-pro"
 rpm_cap = 30
+cost = { input = 1.25e-6, output = 1.0e-5 }
 
 [deployments.gemini-free]
 provider = "google"

@@ -147,8 +147,9 @@ def should_continue(state: WaitSessionState) -> Literal["ask", "aggregate"]:
 def create_checkpointer(db_path: str | Any) -> tuple[SqliteSaver, sqlite3.Connection]:
     """Open a SqliteSaver on the same ``optimizer.db`` as application tables."""
     path = str(db_path)
-    conn = sqlite3.connect(path, check_same_thread=False)
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=30.0)
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     saver = SqliteSaver(conn)
     saver.setup()
@@ -180,8 +181,6 @@ def _node_poll_llm_run(
     phase: SessionPhase = (
         "WAITING" if status not in TERMINAL_RUN_STATUSES else state["phase"]
     )
-    if status not in TERMINAL_RUN_STATUSES:
-        phase = "WAITING"
     logger.debug("poll_llm_run run_id=%s status=%s", run_id, status)
     return {"llm_run_status": status, "phase": phase}
 
@@ -277,7 +276,8 @@ def _node_present_question(
     if isinstance(ctx.answers, QueueAnswerPort):
         item_id = ctx.answers.get_pending_item(session_id)
     else:
-        pending = ctx._raw_answers.get(f"pending:{session_id}")
+        with ctx._lock:
+            pending = ctx._raw_answers.pop(f"pending:{session_id}", None)
         item_id = pending.get("item_id") if pending else None
     if not item_id:
         raise OrchestratorError(
@@ -369,37 +369,48 @@ def _node_capture_response(
                 )
             else:
                 question_id = str(answer.get("question_id", item_id))
-                option_id = str(answer["option_id"])
-                opt = conn.execute(
-                    """
-                    SELECT profile_tag, question_id FROM mcq_options
-                    WHERE option_id = ?
-                    """,
-                    (option_id,),
-                ).fetchone()
-                if opt is None or opt["question_id"] != question_id:
+                # Multi-select confirms arrive as one answer carrying
+                # option_ids; legacy single-select payloads carry option_id.
+                raw_ids = answer.get("option_ids")
+                if raw_ids is None:
+                    raw_ids = [answer["option_id"]]
+                option_ids = [str(x) for x in raw_ids if str(x)]
+                if not option_ids:
                     raise OrchestratorError(
-                        f"option_id={option_id} does not belong to "
-                        f"question_id={question_id}"
+                        f"MCQ answer for question_id={question_id} "
+                        "carried no option ids"
                     )
-                profile_tag = str(opt["profile_tag"])
-                conn.execute(
-                    """
-                    INSERT INTO mcq_responses (
-                        session_id, question_id, option_id, answered_at
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (session_id, question_id, option_id, answered_at),
-                )
-                deltas.append(
-                    {
-                        "kind": "mcq",
-                        "question_id": question_id,
-                        "option_id": option_id,
-                        "profile_tag": profile_tag,
-                        "answered_at": answered_at,
-                    }
-                )
+                for option_id in option_ids:
+                    opt = conn.execute(
+                        """
+                        SELECT profile_tag, question_id FROM mcq_options
+                        WHERE option_id = ?
+                        """,
+                        (option_id,),
+                    ).fetchone()
+                    if opt is None or opt["question_id"] != question_id:
+                        raise OrchestratorError(
+                            f"option_id={option_id} does not belong to "
+                            f"question_id={question_id}"
+                        )
+                    profile_tag = str(opt["profile_tag"])
+                    conn.execute(
+                        """
+                        INSERT INTO mcq_responses (
+                            session_id, question_id, option_id, answered_at
+                        ) VALUES (?, ?, ?, ?)
+                        """,
+                        (session_id, question_id, option_id, answered_at),
+                    )
+                    deltas.append(
+                        {
+                            "kind": "mcq",
+                            "question_id": question_id,
+                            "option_id": option_id,
+                            "profile_tag": profile_tag,
+                            "answered_at": answered_at,
+                        }
+                    )
     except OrchestratorError:
         raise
     except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:

@@ -46,7 +46,8 @@ def load_slider_catalog(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Active slider definitions as QML catalog rows."""
     rows = conn.execute(
         """
-        SELECT slider_key, label, min_value, max_value, step, unit, category
+        SELECT slider_key, label, min_value, max_value, step, unit,
+               default_value, category
         FROM slider_definitions
         WHERE active = 1
         ORDER BY category ASC, slider_key ASC
@@ -60,6 +61,7 @@ def load_slider_catalog(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "max": float(r["max_value"]),
             "step": float(r["step"]),
             "unit": r["unit"] or "",
+            "default": float(r["default_value"]),
             "category": str(r["category"]),
         }
         for r in rows

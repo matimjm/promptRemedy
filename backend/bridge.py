@@ -2,11 +2,17 @@
 
 Holds no visual logic. QML binds to properties and invokes slots; the
 orchestrator pushes state through helpers that emit queued signals.
+
+Threading contract: every slot invoked from QML must return quickly. Anything
+that can block -- network validation of a BYOK key, keyring writes -- runs on a
+daemon worker thread and reports back through queued signals; the Qt event
+loop is never stalled by this class.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Protocol
 
 from PySide6.QtCore import Property, QObject, Signal, Slot
@@ -59,6 +65,7 @@ class UiBridge(QObject):
     sessionPhaseChanged = Signal(str)
     profileSnapshotCreated = Signal(int)
     keyInvalid = Signal(str, str)
+    keyStored = Signal(str)
 
     # Property notify
     _sessionPhaseNotify = Signal()
@@ -89,6 +96,10 @@ class UiBridge(QObject):
         self._session: SessionPort | None = None
         self._workspace: str = ""
         self._ready = False
+        self._store_lock = threading.Lock()
+        self._stores_in_flight: set[str] = set()
+        # Queued onto this QObject's thread when emitted from a worker.
+        self.keyStored.connect(self._on_key_stored)
 
     # -- Properties -----------------------------------------------------------
 
@@ -296,21 +307,59 @@ class UiBridge(QObject):
 
     @Slot(str, str)
     def storeApiKey(self, provider: str, key: str) -> None:
+        """Validate against the provider API, then persist to the OS keyring.
+
+        Validation is a real HTTPS round trip (up to 30s) so the whole flow
+        runs on a daemon worker; results come back via the ``keyStored`` /
+        ``keyInvalid`` queued signals. The key itself lives only in the worker
+        frame until ``keyring`` hands it to the Credential Manager.
+        """
         provider_s = str(provider or "").strip().lower()
         key_s = str(key or "")
         if self._credentials is None:
             self.keyInvalid.emit(provider_s, "Credentials service not ready")
             return
-        try:
-            self._credentials.validate_api_key(provider_s, key_s)
-            store_api_key(provider_s, key_s)
-            self._credentials.clear_auth_block(provider_s)
-            self.refreshApiKeyStatuses()
-            logger.info("storeApiKey succeeded provider=%s", provider_s)
-        except Exception as exc:  # noqa: BLE001
-            reason = str(exc) or "Validation failed"
-            logger.warning("storeApiKey failed provider=%s: %s", provider_s, reason)
-            self.keyInvalid.emit(provider_s, reason)
+
+        with self._store_lock:
+            if provider_s in self._stores_in_flight:
+                logger.info(
+                    "storeApiKey ignored; validation in flight provider=%s",
+                    provider_s,
+                )
+                return
+            self._stores_in_flight.add(provider_s)
+
+        credentials = self._credentials
+
+        def _validate_and_store() -> None:
+            try:
+                credentials.validate_api_key(provider_s, key_s)
+                store_api_key(provider_s, key_s)
+                credentials.clear_auth_block(provider_s)
+                # Property updates belong on the GUI thread -- keyStored is
+                # auto-queued to ``_on_key_stored``, which refreshes statuses.
+                self.keyStored.emit(provider_s)
+                logger.info("storeApiKey succeeded provider=%s", provider_s)
+            except Exception as exc:  # noqa: BLE001
+                reason = str(exc) or "Validation failed"
+                logger.warning(
+                    "storeApiKey failed provider=%s: %s", provider_s, reason
+                )
+                self.keyInvalid.emit(provider_s, reason)
+            finally:
+                with self._store_lock:
+                    self._stores_in_flight.discard(provider_s)
+
+        threading.Thread(
+            target=_validate_and_store,
+            name=f"api-key-store-{provider_s}",
+            daemon=True,
+        ).start()
+
+    @Slot(str)
+    def _on_key_stored(self, _provider: str) -> None:
+        """GUI-thread follow-up for a successful async ``storeApiKey``."""
+        self.refreshApiKeyStatuses()
 
     @Slot(str)
     def clearApiKey(self, provider: str) -> None:
@@ -344,21 +393,27 @@ class UiBridge(QObject):
 
     @Slot(str, "QVariantList")
     def mcqSelected(self, question_id: str, option_ids: list) -> None:
+        """Push exactly one answer per question.
+
+        Multi-select picks travel as a single ``option_ids`` payload; pushing
+        one answer per option would leave orphaned entries in the queue and
+        misattribute them to the next question.
+        """
         ids = [str(x) for x in (option_ids or [])]
         logger.debug("mcqSelected question=%s options=%s", question_id, ids)
-        self.set_phase("CAPTURING")
         if not ids:
             return
+        self.set_phase("CAPTURING")
         try:
-            for option_id in ids:
-                self._answers.push_answer(
-                    self._session_id,
-                    {
-                        "kind": "mcq",
-                        "question_id": question_id,
-                        "option_id": option_id,
-                    },
-                )
+            self._answers.push_answer(
+                self._session_id,
+                {
+                    "kind": "mcq",
+                    "question_id": question_id,
+                    "option_id": ids[0],
+                    "option_ids": ids,
+                },
+            )
         except Exception:  # noqa: BLE001
             logger.exception("Failed to push MCQ answer")
 
