@@ -1,0 +1,7 @@
+{#- _service_expectations.j2 — latency and throughput -#}
+{% import "_macros.j2" as macros %}
+<service_expectations>
+{% for c in ctx.sliders.service | sort(attribute="key") %}
+  {{ macros.constraint(c) }}
+{% endfor %}
+</service_expectations>

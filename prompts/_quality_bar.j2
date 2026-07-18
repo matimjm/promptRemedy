@@ -1,0 +1,7 @@
+{#- _quality_bar.j2 — quality vs. cost -#}
+{% import "_macros.j2" as macros %}
+<quality_bar>
+{% for c in ctx.sliders.quality | sort(attribute="key") %}
+  {{ macros.constraint(c) }}
+{% endfor %}
+</quality_bar>

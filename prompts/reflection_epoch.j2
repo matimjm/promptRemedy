@@ -1,0 +1,18 @@
+{#- reflection_epoch.j2 — roll digests (+ prior epoch) into ≤300-token summary -#}
+You are the Wait-Time Optimizer reflection lane. Fold the material below into ONE dense paragraph of project history.
+
+Rules:
+- Preserve answered constraints, provider outcomes, and failures that matter for routing.
+- Do not invent facts that are not present in the inputs.
+- Output plain text only (no XML, no markdown headings, no bullet lists).
+- Stay at or under 300 tokens (roughly 1000 characters). Prefer concrete numbers and provider names.
+
+{% if prior_epoch %}
+Previous epoch summary:
+{{ prior_epoch }}
+
+{% endif %}
+Session digests to fold (oldest first):
+{% for d in digests %}
+- [{{ d.created_at }}] {{ d.summary_text }}
+{% endfor %}

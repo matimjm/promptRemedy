@@ -1,0 +1,15 @@
+{#- system_prompt.xml.j2 — the ordered envelope -#}
+{% import "_macros.j2" as macros %}
+<system_prompt template="{{ template_version }}">
+{% include "_identity.j2" %}
+{% if ctx.memory %}{% include "_memory_context.j2" %}{% endif %}
+<project_profile project="{{ ctx.project_name | xml_escape }}"
+                 version="{{ ctx.profile_version }}"
+                 generated_at="{{ ctx.generated_at }}">
+{% if ctx.tags %}{% include "_provider_context.j2" %}{% endif %}
+{% if ctx.sliders.budget %}{% include "_budget_envelope.j2" %}{% endif %}
+{% if ctx.sliders.service %}{% include "_service_expectations.j2" %}{% endif %}
+{% if ctx.sliders.quality %}{% include "_quality_bar.j2" %}{% endif %}
+</project_profile>
+{% include "_response_contract.j2" %}
+</system_prompt>

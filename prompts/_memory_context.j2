@@ -1,0 +1,17 @@
+{#- _memory_context.j2 — consolidated cross-session memory -#}
+<memory_context consolidated_at="{{ ctx.memory.consolidated_at | xml_escape }}">
+{% for t in ctx.memory.traits %}
+  <trait key="{{ t.trait_key | xml_escape }}"
+         confidence="{{ t.confidence }}"
+         evidence="{{ t.evidence_count }}"
+         last_confirmed="{{ t.last_confirmed | xml_escape }}">{{ t.statement | xml_escape }}</trait>
+{% endfor %}
+{% if ctx.memory.epoch_summary %}
+  <epoch>{{ ctx.memory.epoch_summary | xml_escape }}</epoch>
+{% endif %}
+{% for e in ctx.memory.episodes %}
+  <episode session="{{ e.session_id | xml_escape }}"
+           ended="{{ e.ended_at | xml_escape }}"
+           relevance="{{ e.relevance }}">{{ e.summary | xml_escape }}</episode>
+{% endfor %}
+</memory_context>

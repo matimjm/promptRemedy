@@ -1,0 +1,66 @@
+# providers.toml — routing metadata only; secrets live in the OS keyring
+
+[embedding]
+deployment = "gemini-embed"
+dimensions = 768
+
+[profiles.default]
+fallback_order = [
+  "anthropic-frontier",
+  "openai-frontier",
+  "google-frontier",
+  "gemini-free",
+  "groq-free",
+  "openrouter-free",
+  "mistral-free",
+]
+
+[profiles.test-free]
+# Permanent zero-cost path (CLAUDE.md / api_gateway_architecture)
+fallback_order = ["gemini-free", "groq-free", "openrouter-free", "mistral-free"]
+
+[deployments.gemini-embed]
+provider = "google"
+model = "gemini/gemini-embedding-001"
+rpm_cap = 30
+cost = { input = 0.0, output = 0.0 }
+
+[deployments.anthropic-frontier]
+provider = "anthropic"
+model = "claude-sonnet-4-20250514"
+rpm_cap = 30
+
+[deployments.openai-frontier]
+provider = "openai"
+model = "gpt-4o"
+rpm_cap = 30
+
+[deployments.google-frontier]
+provider = "google"
+model = "gemini/gemini-2.5-pro"
+rpm_cap = 30
+
+[deployments.gemini-free]
+provider = "google"
+model = "gemini/gemini-2.0-flash"
+rpm_cap = 8
+cost = { input = 0.0, output = 0.0 }
+
+[deployments.groq-free]
+provider = "groq"
+model = "groq/llama-3.3-70b-versatile"
+rpm_cap = 20
+cost = { input = 0.0, output = 0.0 }
+
+[deployments.openrouter-free]
+provider = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+model = "openrouter/meta-llama/llama-3.3-70b-instruct:free"
+rpm_cap = 15
+cost = { input = 0.0, output = 0.0 }
+
+[deployments.mistral-free]
+provider = "mistral"
+model = "mistral/mistral-small-latest"
+rpm_cap = 15
+cost = { input = 0.0, output = 0.0 }

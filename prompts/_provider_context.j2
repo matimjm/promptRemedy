@@ -1,0 +1,8 @@
+{#- _provider_context.j2 — MCQ profile tags -#}
+<provider_context>
+{% for category, values in ctx.tags.items() | sort %}
+{% for tag in values %}
+  <tag category="{{ category | xml_escape }}">{{ tag | xml_escape }}</tag>
+{% endfor %}
+{% endfor %}
+</provider_context>

@@ -1,0 +1,6 @@
+{#- _macros.j2 — shared constraint element -#}
+{% macro constraint(c) -%}
+  <constraint key="{{ c.key | xml_escape }}"
+              label="{{ c.label | xml_escape }}"
+              unit="{{ c.unit | default('', true) | xml_escape }}">{{ c.value }}</constraint>
+{%- endmacro %}

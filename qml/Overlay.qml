@@ -1,0 +1,776 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Shapes
+import QtQuick.Window
+import AppTheme 1.0
+
+ApplicationWindow {
+    id: overlay
+
+    property bool userCollapsed: false
+    property bool pinned: true
+    property bool toastVisible: false
+    property string toastText: ""
+    property color toastColor: Theme.ink
+    property bool flashCommit: false
+    property bool doneCollapsed: false
+    property bool settingsPinned: false
+
+    readonly property bool isPill: userCollapsed
+        || bridge.sessionPhase === "IDLE"
+        || (bridge.sessionPhase === "DONE" && doneCollapsed)
+
+    width: isPill ? Theme.pillW : Theme.expandedW
+    height: isPill ? Theme.pillH : Theme.expandedH
+    x: Screen.width - width - Theme.screenMargin
+    y: Screen.height - height - Theme.screenMargin
+    visible: true
+    color: "transparent"
+    title: "Wait-Time Optimizer"
+    flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+
+    Behavior on width {
+        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+    }
+    Behavior on height {
+        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+    }
+    Behavior on x {
+        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+    }
+    Behavior on y {
+        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+    }
+
+    QtObject {
+        id: session
+        property var currentQuestion: ({})
+    }
+
+
+    Connections {
+        target: bridge
+        function onQuestionPayload(q) {
+            session.currentQuestion = q
+        }
+        function onRunStatusChanged(s) {
+            runMonitor.runState = s
+        }
+        function onSessionPhaseChanged(p) {
+            if (p !== "DONE")
+                overlay.doneCollapsed = false
+            if (p === "CAPTURING")
+                overlay.flashCommit = true
+            if (overlay.settingsPinned)
+                return
+            if (p === "ASKING"
+                && session.currentQuestion
+                && session.currentQuestion.kind === "mcq")
+                tabs.currentIndex = 1
+            else if (p === "ASKING"
+                && session.currentQuestion
+                && session.currentQuestion.kind === "slider")
+                tabs.currentIndex = 0
+            else if (p === "WAITING"
+                || p === "DONE"
+                || p === "AGGREGATING"
+                || p === "SNAPSHOT")
+                tabs.currentIndex = 2
+        }
+        function onProfileSnapshotCreated(version) {
+            overlay.toastText = "profile v" + version + " saved"
+            overlay.toastColor = Theme.ink
+            overlay.toastVisible = true
+            toastTimer.restart()
+        }
+        function onKeyInvalid(provider, reason) {
+            overlay.toastText = provider + ": " + reason
+            overlay.toastColor = Theme.danger
+            overlay.toastVisible = true
+            toastTimer.restart()
+        }
+    }
+
+    Timer {
+        id: toastTimer
+        interval: 2500
+        onTriggered: overlay.toastVisible = false
+    }
+
+    Timer {
+        id: flashTimer
+        interval: 180
+        running: overlay.flashCommit
+        onTriggered: overlay.flashCommit = false
+    }
+
+    Timer {
+        id: doneHold
+        interval: 10000
+        running: bridge.sessionPhase === "DONE" && !overlay.doneCollapsed
+        onTriggered: overlay.doneCollapsed = true
+    }
+
+    Shortcut {
+        sequences: ["Escape"]
+        onActivated: overlay.userCollapsed = true
+    }
+
+    // ----- Reusable components -----
+
+    component SliderRow: RowLayout {
+        id: sliderRow
+        required property var def
+        spacing: 8
+        width: parent ? parent.width : 360
+
+        Label {
+            text: sliderRow.def.label || ""
+            color: Theme.ink
+            Layout.preferredWidth: 140
+            wrapMode: Text.WordWrap
+            font.pixelSize: 12
+        }
+        Slider {
+            id: input
+            from: Number(sliderRow.def.min)
+            to: Number(sliderRow.def.max)
+            stepSize: Number(sliderRow.def.step)
+            value: Number(sliderRow.def.min)
+            snapMode: Slider.SnapAlways
+            Layout.fillWidth: true
+            onPressedChanged: {
+                if (!pressed)
+                    bridge.sliderCommitted(sliderRow.def.sliderKey, value)
+            }
+        }
+        Label {
+            text: Number(input.value).toFixed(0) + " " + (sliderRow.def.unit || "")
+            font.family: "Cascadia Mono"
+            font.pixelSize: 12
+            color: input.pressed || overlay.flashCommit ? Theme.accent : Theme.muted
+            Layout.preferredWidth: 90
+            horizontalAlignment: Text.AlignRight
+            Behavior on color {
+                ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+            }
+        }
+    }
+
+    component McqPanel: Frame {
+        id: mcqRoot
+        property var question: ({})
+        readonly property bool multi: !!(question && question.multi_select)
+        property var selectedIds: []
+
+        background: Rectangle {
+            radius: Theme.cardRadius
+            color: Theme.panel
+            border.color: overlay.flashCommit ? Theme.accent : Theme.border
+            Behavior on border.color {
+                ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+            }
+        }
+        padding: 12
+
+        Behavior on x {
+            NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: (mcqRoot.question && mcqRoot.question.prompt) || "Question"
+                    color: Theme.ink
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                    font.pixelSize: 13
+                }
+                Label {
+                    text: (mcqRoot.question && mcqRoot.question.category) || ""
+                    color: Theme.inkOnAccent
+                    padding: 4
+                    background: Rectangle { radius: 4; color: Theme.accent }
+                    font.pixelSize: 10
+                }
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: (mcqRoot.question && mcqRoot.question.options) || []
+                    delegate: Button {
+                        required property var modelData
+                        required property int index
+                        checkable: true
+                        checked: mcqRoot.selectedIds.indexOf(modelData.option_id) >= 0
+                        text: (index + 1) + ". " + (modelData.label || "")
+                        onClicked: {
+                            const id = modelData.option_id
+                            let next = mcqRoot.selectedIds.slice()
+                            if (mcqRoot.multi) {
+                                const i = next.indexOf(id)
+                                if (i >= 0)
+                                    next.splice(i, 1)
+                                else
+                                    next.push(id)
+                            } else {
+                                next = [id]
+                            }
+                            mcqRoot.selectedIds = next
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    flat: true
+                    text: "Skip (S)"
+                    onClicked: {
+                        const qid = (mcqRoot.question && (mcqRoot.question.question_id || mcqRoot.question.item_id)) || ""
+                        bridge.questionSkipped(qid)
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: "Confirm"
+                    highlighted: true
+                    enabled: mcqRoot.selectedIds.length > 0
+                    onClicked: {
+                        const qid = (mcqRoot.question && (mcqRoot.question.question_id || mcqRoot.question.item_id)) || ""
+                        bridge.mcqSelected(qid, mcqRoot.selectedIds)
+                    }
+                }
+            }
+        }
+
+        Shortcut {
+            sequences: ["S"]
+            enabled: mcqRoot.visible
+            onActivated: {
+                const qid = (mcqRoot.question && (mcqRoot.question.question_id || mcqRoot.question.item_id)) || ""
+                bridge.questionSkipped(qid)
+            }
+        }
+        Shortcut {
+            sequences: ["Return", "Enter"]
+            enabled: mcqRoot.visible && mcqRoot.selectedIds.length > 0
+            onActivated: {
+                const qid = (mcqRoot.question && (mcqRoot.question.question_id || mcqRoot.question.item_id)) || ""
+                bridge.mcqSelected(qid, mcqRoot.selectedIds)
+            }
+        }
+    }
+
+    component RunMonitor: Item {
+        id: monitor
+        property string runState: "idle"
+
+        states: [
+            State {
+                name: "running"
+                when: monitor.runState === "running"
+            },
+            State {
+                name: "succeeded"
+                when: monitor.runState === "succeeded"
+            },
+            State {
+                name: "failed"
+                when: monitor.runState === "failed" || monitor.runState === "cancelled"
+            }
+        ]
+
+        transitions: [
+            Transition {
+                ColorAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+            }
+        ]
+
+        ColumnLayout {
+            anchors.centerIn: parent
+            spacing: 12
+
+            Item {
+                Layout.alignment: Qt.AlignHCenter
+                width: 72
+                height: 72
+
+                BusyIndicator {
+                    anchors.centerIn: parent
+                    running: monitor.runState === "running"
+                    visible: running
+                    width: 64
+                    height: 64
+                }
+
+                Shape {
+                    anchors.fill: parent
+                    visible: monitor.runState === "succeeded"
+                        || monitor.runState === "failed"
+                        || monitor.runState === "cancelled"
+                    opacity: visible ? 1 : 0
+                    Behavior on opacity {
+                        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+                    }
+                    ShapePath {
+                        strokeWidth: 6
+                        strokeColor: monitor.runState === "succeeded" ? Theme.success : Theme.danger
+                        fillColor: "transparent"
+                        capStyle: ShapePath.RoundCap
+                        startX: 36; startY: 6
+                        PathAngleArc {
+                            centerX: 36; centerY: 36
+                            radiusX: 30; radiusY: 30
+                            startAngle: -90
+                            sweepAngle: 300
+                        }
+                    }
+                }
+            }
+
+            Label {
+                Layout.alignment: Qt.AlignHCenter
+                text: bridge.runStatusText
+                color: Theme.ink
+                font.pixelSize: 14
+            }
+            Label {
+                id: elapsedLabel
+                Layout.alignment: Qt.AlignHCenter
+                text: "0s"
+                color: Theme.muted
+                font.family: "Cascadia Mono"
+                font.pixelSize: 12
+            }
+            Timer {
+                interval: 1000
+                running: monitor.runState === "running"
+                repeat: true
+                property int secs: 0
+                onTriggered: {
+                    secs += 1
+                    elapsedLabel.text = secs + "s"
+                }
+                onRunningChanged: {
+                    if (running) {
+                        secs = 0
+                        elapsedLabel.text = "0s"
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- Surface -----
+
+    Rectangle {
+        id: surface
+        anchors.fill: parent
+        radius: Theme.surfaceRadius
+        color: Qt.platform.os === "windows" ? Qt.rgba(0.125, 0.125, 0.125, 0.82) : Theme.bg
+        border.color: Theme.border
+        clip: true
+
+        // Collapsed pill content
+        MouseArea {
+            anchors.fill: parent
+            visible: overlay.isPill
+            onClicked: {
+                if (bridge.sessionPhase === "IDLE" || bridge.sessionPhase === "DONE") {
+                    bridge.startWaitSession()
+                    overlay.userCollapsed = false
+                    overlay.doneCollapsed = false
+                } else {
+                    overlay.userCollapsed = false
+                }
+            }
+            RowLayout {
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+                Rectangle {
+                    width: 10; height: 10; radius: 5
+                    color: bridge.sessionPhase === "DONE"
+                        ? (bridge.runStatusText === "succeeded" ? Theme.success : Theme.danger)
+                        : Theme.accent
+                }
+                Label {
+                    text: (bridge.sessionPhase === "IDLE" || bridge.sessionPhase === "DONE")
+                        ? "Start session"
+                        : "Wait-Time Optimizer"
+                    color: Theme.ink
+                    font.pixelSize: 12
+                    Layout.fillWidth: true
+                }
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 10
+            spacing: 8
+            visible: !overlay.isPill
+
+            // Title bar
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                color: Theme.panel
+                radius: Theme.cardRadius
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    spacing: 6
+
+                    Label {
+                        text: "◉"
+                        color: Theme.accent
+                    }
+                    Label {
+                        text: "Wait-Time Optimizer"
+                        color: Theme.ink
+                        font.pixelSize: 13
+                        Layout.fillWidth: true
+                    }
+                    ToolButton {
+                        text: "End"
+                        flat: true
+                        visible: bridge.sessionPhase !== "IDLE"
+                            && bridge.sessionPhase !== "DONE"
+                        onClicked: bridge.endWaitSession()
+                    }
+                    ToolButton {
+                        checkable: true
+                        checked: overlay.pinned
+                        text: "📌"
+                        onToggled: {
+                            overlay.pinned = checked
+                            if (checked)
+                                overlay.flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                            else
+                                overlay.flags = Qt.FramelessWindowHint | Qt.Tool
+                        }
+                    }
+                    ToolButton {
+                        text: "—"
+                        flat: true
+                        onClicked: overlay.userCollapsed = true
+                    }
+                    ToolButton {
+                        text: "✕"
+                        flat: true
+                        onClicked: Qt.quit()
+                    }
+                }
+
+                DragHandler {
+                    target: null
+                    onActiveChanged: if (active) overlay.startSystemMove()
+                }
+            }
+
+            TabBar {
+                id: tabs
+                Layout.fillWidth: true
+                onCurrentIndexChanged: {
+                    overlay.settingsPinned = (currentIndex === 3)
+                    if (currentIndex === 3) {
+                        bridge.refreshApiKeyStatuses()
+                        bridge.refreshProviderProfiles()
+                    }
+                }
+
+                TabButton { text: "Sliders" }
+                TabButton { text: "Questions" }
+                TabButton { text: "Run" }
+                TabButton { text: "Settings" }
+            }
+
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: tabs.currentIndex
+
+                // Sliders panel
+                ScrollView {
+                    clip: true
+                    ColumnLayout {
+                        width: overlay.width - 40
+                        spacing: 10
+                        Repeater {
+                            model: bridge.sliderCatalog
+                            delegate: SliderRow {
+                                required property var modelData
+                                def: modelData
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+                }
+
+                // MCQ panel
+                Item {
+                    McqPanel {
+                        anchors.fill: parent
+                        anchors.margins: 4
+                        question: session.currentQuestion && session.currentQuestion.kind === "mcq"
+                            ? session.currentQuestion
+                            : {
+                                prompt: "Waiting for a question…",
+                                category: "",
+                                options: [],
+                                multi_select: false
+                            }
+                    }
+                }
+
+                // Run monitor
+                Item {
+                    RunMonitor {
+                        id: runMonitor
+                        anchors.fill: parent
+                    }
+                }
+
+                // BYOK Settings
+                ScrollView {
+                    clip: true
+                    ColumnLayout {
+                        width: overlay.width - 40
+                        spacing: 12
+
+                        Label {
+                            text: "Provider profile"
+                            color: Theme.ink
+                            font.pixelSize: 14
+                            font.bold: true
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: "Routing profile from providers.toml. test-free is the zero-cost default."
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+                        ComboBox {
+                            id: profileCombo
+                            Layout.fillWidth: true
+                            model: bridge.providerProfiles
+                            textRole: "name"
+                            // Keep selection in sync with bridge without re-entrant loops
+                            property bool syncing: false
+                            Component.onCompleted: syncFromBridge()
+                            Connections {
+                                target: bridge
+                                function onActiveProviderProfileChanged() {
+                                    profileCombo.syncFromBridge()
+                                }
+                                function onProviderProfilesChanged() {
+                                    profileCombo.syncFromBridge()
+                                }
+                            }
+                            function syncFromBridge() {
+                                syncing = true
+                                const active = bridge.activeProviderProfile
+                                let idx = -1
+                                for (let i = 0; i < model.length; i++) {
+                                    const row = model[i]
+                                    const name = row && row.name !== undefined ? row.name : row
+                                    if (name === active) {
+                                        idx = i
+                                        break
+                                    }
+                                }
+                                if (idx >= 0)
+                                    currentIndex = idx
+                                syncing = false
+                            }
+                            onActivated: function (index) {
+                                if (syncing)
+                                    return
+                                const row = model[index]
+                                const name = row && row.name !== undefined ? row.name : String(row)
+                                if (name && name !== bridge.activeProviderProfile)
+                                    bridge.setProviderProfile(name)
+                            }
+                        }
+
+                        Label {
+                            text: "API keys"
+                            color: Theme.ink
+                            font.pixelSize: 14
+                            font.bold: true
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: "Keys stay in Windows Credential Manager. Status only — secrets are never shown again."
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Repeater {
+                            model: bridge.apiKeyStatuses
+                            delegate: Rectangle {
+                                id: keyRow
+                                required property var modelData
+                                Layout.fillWidth: true
+                                implicitHeight: keyCol.implicitHeight + 16
+                                radius: Theme.cardRadius
+                                color: Theme.panel
+                                border.color: Theme.border
+
+                                property string draftKey: ""
+
+                                ColumnLayout {
+                                    id: keyCol
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 8
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label {
+                                            text: keyRow.modelData.label || keyRow.modelData.provider
+                                            color: Theme.ink
+                                            font.pixelSize: 13
+                                            Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: keyRow.modelData.configured ? "Configured" : "Not set"
+                                            color: keyRow.modelData.configured ? Theme.success : Theme.muted
+                                            font.pixelSize: 11
+                                        }
+                                    }
+
+                                    TextField {
+                                        id: keyField
+                                        Layout.fillWidth: true
+                                        placeholderText: "Paste API key…"
+                                        echoMode: TextInput.Password
+                                        color: Theme.ink
+                                        onTextChanged: keyRow.draftKey = text
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Button {
+                                            text: "Save"
+                                            highlighted: true
+                                            enabled: keyRow.draftKey.length > 0
+                                            onClicked: {
+                                                bridge.storeApiKey(keyRow.modelData.provider, keyRow.draftKey)
+                                                keyField.text = ""
+                                                keyRow.draftKey = ""
+                                            }
+                                        }
+                                        Button {
+                                            text: "Clear"
+                                            flat: true
+                                            enabled: keyRow.modelData.configured
+                                            onClicked: bridge.clearApiKey(keyRow.modelData.provider)
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Status bar
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: bridge.sessionPhase
+                    color: Theme.muted
+                    font.family: "Cascadia Mono"
+                    font.pixelSize: 11
+                }
+                Item { Layout.fillWidth: true }
+                Label {
+                    text: "local"
+                    color: Theme.muted
+                    font.pixelSize: 11
+                }
+            }
+        }
+
+        // Toast
+        Rectangle {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 48
+            width: toastLabel.implicitWidth + 24
+            height: 32
+            radius: Theme.cardRadius
+            color: Theme.panel
+            border.color: Theme.border
+            visible: overlay.toastVisible
+            opacity: visible ? 1 : 0
+            Behavior on opacity {
+                NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
+            }
+            Label {
+                id: toastLabel
+                anchors.centerIn: parent
+                text: overlay.toastText
+                color: overlay.toastColor
+                font.pixelSize: 12
+            }
+        }
+
+        // Declarative states keyed by bridge.sessionPhase
+        states: [
+            State {
+                name: "idle"
+                when: bridge.sessionPhase === "IDLE"
+            },
+            State {
+                name: "waiting"
+                when: bridge.sessionPhase === "WAITING"
+            },
+            State {
+                name: "asking"
+                when: bridge.sessionPhase === "ASKING"
+            },
+            State {
+                name: "capturing"
+                when: bridge.sessionPhase === "CAPTURING"
+                PropertyChanges { target: surface; border.color: Theme.accent }
+            },
+            State {
+                name: "done"
+                when: bridge.sessionPhase === "DONE"
+            }
+        ]
+
+        transitions: [
+            Transition {
+                from: "*"; to: "*"
+                ColorAnimation {
+                    duration: 150
+                    easing.type: Easing.OutCubic
+                }
+                NumberAnimation {
+                    duration: 150
+                    easing.type: Easing.OutCubic
+                }
+            }
+        ]
+    }
+
+    Component.onCompleted: bridge.uiReady()
+}
