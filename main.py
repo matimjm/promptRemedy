@@ -1,17 +1,23 @@
-"""Wait-Time Optimizer -- application entrypoint (PySide6 + QML overlay)."""
+"""Wait-Time Optimizer -- application entrypoint (PySide6 + QML overlay).
+
+Runs as a tray-resident background utility: the overlay stays hidden while idle
+and pops to screen center only during a detected model wait (or when summoned
+from the tray). ``QApplication`` (not ``QGuiApplication``) is required so the
+system-tray icon and menu are available.
+"""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QUrl, Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 # Repo root on sys.path for `backend` package imports.
 _ROOT = Path(__file__).resolve().parent
@@ -30,9 +36,9 @@ from backend.trigger import (  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-# DWM constants (Windows 11 Mica / acrylic transient backdrop)
-_DWMWA_SYSTEMBACKDROP_TYPE = 38
-_DWMSBT_TRANSIENTWINDOW = 3
+# Accent motif reused from qml/AppTheme/Theme.qml so the tray icon matches.
+_ACCENT = "#60cdff"
+_INK_ON_ACCENT = "#0b2436"
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -64,30 +70,66 @@ def _apply_style() -> None:
     logger.info("QQuickStyle=FluentWinUI3 (fallback=Material)")
 
 
-def apply_mica_backdrop(win_id: int) -> bool:
-    """Enable DWMSBT_TRANSIENTWINDOW on a frameless HWND. Returns True on success."""
-    if os.name != "nt" or not win_id:
-        return False
+def _tray_icon() -> QIcon:
+    """Draw the accent 'ring' motif into a QIcon (no asset file needed)."""
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
     try:
-        import ctypes
-        from ctypes import wintypes
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(_ACCENT)))
+        painter.drawEllipse(8, 8, 48, 48)
+        painter.setBrush(QBrush(QColor(_INK_ON_ACCENT)))
+        painter.drawEllipse(24, 24, 16, 16)
+    finally:
+        painter.end()
+    return QIcon(pix)
 
-        dwmapi = ctypes.WinDLL("dwmapi")
-        value = wintypes.DWORD(_DWMSBT_TRANSIENTWINDOW)
-        result = dwmapi.DwmSetWindowAttribute(
-            wintypes.HWND(int(win_id)),
-            wintypes.DWORD(_DWMWA_SYSTEMBACKDROP_TYPE),
-            ctypes.byref(value),
-            ctypes.sizeof(value),
-        )
-        if result != 0:
-            logger.warning("DwmSetWindowAttribute failed HRESULT=%s", result)
-            return False
-        logger.info("Mica/transient backdrop applied hwnd=%s", win_id)
-        return True
+
+def _raise_window(root: object) -> None:
+    """Bring the overlay window to the foreground (best effort)."""
+    try:
+        root.requestActivate()  # type: ignore[attr-defined]
     except Exception:  # noqa: BLE001
-        logger.exception("Mica backdrop unavailable")
-        return False
+        logger.debug("requestActivate unavailable on root window")
+
+
+def _build_tray(
+    app: QApplication,
+    bridge: UiBridge,
+    root: object,
+) -> QSystemTrayIcon:
+    """System-tray icon + menu: open/settings, start/end session, quit."""
+    tray = QSystemTrayIcon(_tray_icon(), app)
+    tray.setToolTip("Wait-Time Optimizer")
+
+    menu = QMenu()
+    act_open = menu.addAction("Open / Settings")
+    act_start = menu.addAction("Start session")
+    act_end = menu.addAction("End session")
+    menu.addSeparator()
+    act_quit = menu.addAction("Quit")
+    tray.setContextMenu(menu)
+
+    def _open_settings() -> None:
+        bridge.request_show("settings")
+        _raise_window(root)
+
+    def _on_activated(reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            _open_settings()
+
+    act_open.triggered.connect(_open_settings)
+    act_start.triggered.connect(bridge.startWaitSession)
+    act_end.triggered.connect(bridge.endWaitSession)
+    act_quit.triggered.connect(app.quit)
+    tray.activated.connect(_on_activated)
+    tray.show()
+    return tray
 
 
 def main() -> int:
@@ -101,9 +143,12 @@ def main() -> int:
     install_api_key_redact_filter()
     _apply_style()
 
-    app = QGuiApplication(sys.argv)
+    app = QApplication(sys.argv)
     app.setApplicationName("Wait-Time Optimizer")
     app.setOrganizationName("WaitTimeOptimizer")
+    # Tray-resident: the overlay hides to the tray while idle, so hiding the
+    # only window must NOT quit the process. Quit happens from the tray menu.
+    app.setQuitOnLastWindowClosed(False)
 
     bridge = UiBridge()
     controller = SessionController(
@@ -152,11 +197,15 @@ def main() -> int:
         return 1
 
     root = engine.rootObjects()[0]
-    try:
-        wid = int(root.winId())  # type: ignore[attr-defined]
-        apply_mica_backdrop(wid)
-    except Exception:  # noqa: BLE001
-        logger.exception("Could not apply Mica to root window")
+
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        tray = _build_tray(app, bridge, root)
+        app._tray = tray  # type: ignore[attr-defined] — keep a strong ref alive
+    else:
+        logger.warning(
+            "System tray unavailable; summoning the overlay for settings"
+        )
+        bridge.request_show("settings")
 
     detector.start()
     bridge.uiReady()

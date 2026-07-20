@@ -14,6 +14,8 @@ import keyring
 __all__ = [
     "BYOK_PROVIDERS",
     "DEFAULT_PROFILE",
+    "FREE_PROVIDERS",
+    "KEY_PROVIDERS",
     "DeploymentSpec",
     "EmbeddingConfig",
     "ProfileSpec",
@@ -34,11 +36,62 @@ DEFAULT_PROFILE = "test-free"
 _KEYRING_SERVICE = "wait-time-optimizer"
 _DEFAULT_EMBED_DIMS = 768
 
+# Paid, bring-your-own-key providers. Locked tuple (see test_credentials).
 BYOK_PROVIDERS: tuple[str, ...] = ("anthropic", "openai", "google")
-_BYOK_LABELS: dict[str, str] = {
+
+# Free-tier providers: a no-cost signup token (no credit card) unlocks these.
+# They are the primary, recommended path -- CLAUDE.md mandates preserving the
+# zero-cost route, so these lead the Settings UI and the routing order.
+FREE_PROVIDERS: tuple[str, ...] = ("groq", "google", "openrouter", "mistral")
+
+# Every provider the UI may hold a keyring secret for, free tier first. ``google``
+# is a member of both tiers (one key powers the free Gemini deployments, the
+# embedding model, and the paid frontier model); it is surfaced once, as free.
+KEY_PROVIDERS: tuple[str, ...] = (
+    "groq",
+    "google",
+    "openrouter",
+    "mistral",
+    "anthropic",
+    "openai",
+)
+
+_PROVIDER_LABELS: dict[str, str] = {
+    "groq": "Groq",
+    "google": "Google Gemini",
+    "openrouter": "OpenRouter",
+    "mistral": "Mistral",
     "anthropic": "Anthropic",
     "openai": "OpenAI",
-    "google": "Google Gemini",
+}
+
+# "free" providers are the featured no-cost path; "byok" are optional and paid.
+_PROVIDER_TIER: dict[str, str] = {
+    "groq": "free",
+    "google": "free",
+    "openrouter": "free",
+    "mistral": "free",
+    "anthropic": "byok",
+    "openai": "byok",
+}
+
+# Where to get a token, shown as a hint in Settings (opened in the browser).
+_PROVIDER_SIGNUP: dict[str, str] = {
+    "groq": "https://console.groq.com/keys",
+    "google": "https://aistudio.google.com/apikey",
+    "openrouter": "https://openrouter.ai/keys",
+    "mistral": "https://console.mistral.ai/api-keys",
+    "anthropic": "https://console.anthropic.com/settings/keys",
+    "openai": "https://platform.openai.com/api-keys",
+}
+
+_PROVIDER_HINT: dict[str, str] = {
+    "groq": "Free · fast Llama 3.3 70B",
+    "google": "Free tier · Gemini 2.0 Flash · also powers memory",
+    "openrouter": "Free · rotating open models",
+    "mistral": "Free tier · small models",
+    "anthropic": "Paid · Claude",
+    "openai": "Paid · GPT-4o",
 }
 
 
@@ -218,17 +271,17 @@ def keyring_service_name() -> str:
     return _KEYRING_SERVICE
 
 
-def _require_byok_provider(provider: str) -> str:
+def _require_key_provider(provider: str) -> str:
     name = str(provider or "").strip().lower()
-    if name not in BYOK_PROVIDERS:
-        known = ", ".join(BYOK_PROVIDERS)
-        raise ProvidersError(f"Unknown BYOK provider {provider!r}; known: {known}")
+    if name not in KEY_PROVIDERS:
+        known = ", ".join(KEY_PROVIDERS)
+        raise ProvidersError(f"Unknown provider {provider!r}; known: {known}")
     return name
 
 
 def has_api_key(provider: str) -> bool:
     """Return True when a non-empty key exists in the OS keyring."""
-    name = _require_byok_provider(provider)
+    name = _require_key_provider(provider)
     try:
         secret = keyring.get_password(_KEYRING_SERVICE, name)
     except Exception as exc:  # noqa: BLE001
@@ -239,7 +292,7 @@ def has_api_key(provider: str) -> bool:
 
 def store_api_key(provider: str, key: str) -> None:
     """Persist a validated API key (caller must validate first)."""
-    name = _require_byok_provider(provider)
+    name = _require_key_provider(provider)
     cleaned = str(key or "").strip()
     if not cleaned:
         raise ProvidersError("API key must not be empty")
@@ -252,7 +305,7 @@ def store_api_key(provider: str, key: str) -> None:
 
 def clear_api_key(provider: str) -> None:
     """Remove a provider key from the keyring (missing key is a no-op)."""
-    name = _require_byok_provider(provider)
+    name = _require_key_provider(provider)
     try:
         keyring.delete_password(_KEYRING_SERVICE, name)
     except Exception as exc:  # noqa: BLE001 — backends vary; missing is fine
@@ -265,13 +318,21 @@ def clear_api_key(provider: str) -> None:
 
 
 def api_key_statuses() -> list[dict[str, Any]]:
-    """Status rows for the Settings UI (never includes secret values)."""
+    """Status rows for the Settings UI (never includes secret values).
+
+    Ordered free-tier first (the recommended zero-cost path), then paid BYOK.
+    Each row carries a ``tier`` ("free"/"byok"), a human ``hint``, and the
+    ``signup_url`` where a token can be obtained.
+    """
     rows: list[dict[str, Any]] = []
-    for provider in BYOK_PROVIDERS:
+    for provider in KEY_PROVIDERS:
         rows.append(
             {
                 "provider": provider,
-                "label": _BYOK_LABELS.get(provider, provider),
+                "label": _PROVIDER_LABELS.get(provider, provider),
+                "tier": _PROVIDER_TIER.get(provider, "byok"),
+                "hint": _PROVIDER_HINT.get(provider, ""),
+                "signup_url": _PROVIDER_SIGNUP.get(provider, ""),
                 "configured": has_api_key(provider),
             }
         )

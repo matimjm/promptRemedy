@@ -87,5 +87,9 @@ QML `states` / `transitions` on `#surface` use **150ms** `NumberAnimation` / `Co
 
 ## Session report log
 
-Append-only log of versioned profile snapshots written by `ReportGenerator` after each wait session concludes (budget ceilings, provider fallback config, gateway attempts).
+After each wait session concludes, `ReportGenerator` appends one Markdown entry
+(profile constraints, provider fallback config, gateway attempts, digest, and the
+profile JSON) to a single rolling file, **`session_reports.md`** at the repo root.
+No Typst or PDF is produced — the report is a plain `.md` the user opens in any
+editor.
 

@@ -1,23 +1,19 @@
-"""Post-run architectural reporting for the Wait-Time Optimizer.
+"""Post-run session reporting for the Wait-Time Optimizer.
 
-Extracts session history from SQLite, appends a DESIGN.md log entry, renders a
-facade-based Typst report via Jinja2, and optionally compiles a PDF with the
-local ``typst`` CLI when present on PATH.
+Extracts session history from SQLite and appends one entry to a single, rolling
+Markdown file (``session_reports.md`` at the repo root). No Typst, no PDF -- a
+plain, human-readable log the user can open in any editor.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import shutil
-import subprocess
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
-
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from .database import DatabaseManager
 
@@ -32,9 +28,12 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_DESIGN_LOG_HEADING = "## Session report log"
-_TEMPLATE_NAME = "session_report.typ.j2"
-_TYPST_TIMEOUT_S = 120.0
+_REPORT_FILENAME = "session_reports.md"
+_REPORT_TITLE = "# Wait-Time Optimizer — Session Reports"
+_REPORT_INTRO = (
+    "_A single running log of wait-session outcomes. "
+    "Newest entries at the bottom._"
+)
 _RECENT_SNAPSHOTS = 8
 
 
@@ -82,11 +81,9 @@ class SessionReportData(TypedDict):
 
 @dataclass(frozen=True)
 class ReportPaths:
-    """Filesystem artifacts produced by :meth:`ReportGenerator.generate`."""
+    """Filesystem artifact produced by :meth:`ReportGenerator.generate`."""
 
-    typ_path: Path
-    pdf_path: Path | None
-    design_md: Path
+    md_path: Path
 
 
 def _utc_now() -> str:
@@ -98,57 +95,34 @@ def _utc_now() -> str:
     )
 
 
-def typst_escape(value: Any) -> str:
-    """Escape free text for Typst content (not raw blocks)."""
-    text = "" if value is None else str(value)
-    return (
-        text.replace("\\", "\\\\")
-        .replace("#", "\\#")
-        .replace("`", "\\`")
-        .replace("@", "\\@")
-        .replace("$", "\\$")
-    )
+def _md_cell(value: Any) -> str:
+    """Stringify a value for a Markdown table cell (pipes/newlines neutralized)."""
+    text = "—" if value is None else str(value)
+    return text.replace("|", "\\|").replace("\n", " ").strip() or "—"
 
 
 class ReportGenerator:
-    """Compile Markdown + Typst session reports from database snapshots."""
+    """Append Markdown session reports built from database snapshots."""
 
     def __init__(
         self,
         db: DatabaseManager,
         *,
         repo_root: Path,
-        design_md: Path | None = None,
-        templates_dir: Path | None = None,
-        reports_dir: Path | None = None,
+        report_md: Path | None = None,
     ) -> None:
         self._db = db
         self._repo_root = Path(repo_root).resolve()
-        self._design_md = (
-            Path(design_md).resolve()
-            if design_md is not None
-            else self._repo_root / "DESIGN.md"
+        self._report_md = (
+            Path(report_md).resolve()
+            if report_md is not None
+            else self._repo_root / _REPORT_FILENAME
         )
-        self._templates_dir = (
-            Path(templates_dir).resolve()
-            if templates_dir is not None
-            else Path(__file__).resolve().parent / "templates"
-        )
-        self._reports_dir = (
-            Path(reports_dir).resolve()
-            if reports_dir is not None
-            else self._repo_root / "reports"
-        )
-        self._lock = threading.Lock()
         self._md_lock = threading.Lock()
-        self._env = Environment(
-            loader=FileSystemLoader(str(self._templates_dir)),
-            undefined=StrictUndefined,
-            autoescape=False,
-            trim_blocks=True,
-            lstrip_blocks=True,
-        )
-        self._env.filters["typst_escape"] = typst_escape
+
+    @property
+    def report_md(self) -> Path:
+        return self._report_md
 
     def extract(
         self,
@@ -343,16 +317,10 @@ class ReportGenerator:
         run_id: str | None = None,
         session_id: str | None = None,
     ) -> ReportPaths:
-        """Extract data, sync DESIGN.md, write Typst, optionally compile PDF."""
+        """Extract data and append one Markdown entry to the rolling report."""
         data = self.extract(run_id=run_id, session_id=session_id)
-        self.append_design_log(data)
-        typ_path = self.render_typst(data)
-        pdf_path = self.compile_typst(typ_path)
-        return ReportPaths(
-            typ_path=typ_path,
-            pdf_path=pdf_path,
-            design_md=self._design_md,
-        )
+        self.append_markdown(data)
+        return ReportPaths(md_path=self._report_md)
 
     def schedule(
         self,
@@ -365,11 +333,7 @@ class ReportGenerator:
         def _worker() -> None:
             try:
                 paths = self.generate(run_id=run_id, session_id=session_id)
-                logger.info(
-                    "Session report written typ=%s pdf=%s",
-                    paths.typ_path,
-                    paths.pdf_path,
-                )
+                logger.info("Session report appended md=%s", paths.md_path)
             except Exception:  # noqa: BLE001 — never raise into the graph
                 logger.exception(
                     "Session reporter failed run_id=%s session_id=%s",
@@ -384,8 +348,8 @@ class ReportGenerator:
         )
         thread.start()
 
-    def append_design_log(self, data: SessionReportData) -> None:
-        """Append a structured profile/budget/provider block to DESIGN.md."""
+    def render_markdown(self, data: SessionReportData) -> str:
+        """Build one Markdown section for a finished wait session."""
         budget = data["budget_ceilings"]
         providers = data["provider_config"]
         access_tier = providers.get("access_tier", "unknown")
@@ -393,114 +357,87 @@ class ReportGenerator:
         if not isinstance(provider_list, list):
             provider_list = [provider_list]
 
-        budget_bits = ", ".join(
-            f"{k}={v}" for k, v in sorted(budget.items())
-        ) or "(none)"
-        provider_bits = (
-            f"access_tier={access_tier}; providers={provider_list}"
+        service = data["profile"].get("service", {})
+        quality = data["profile"].get("quality", {})
+
+        budget_bits = (
+            ", ".join(f"`{k}` = {v}" for k, v in sorted(budget.items()))
+            or "_(none)_"
         )
+
+        lines: list[str] = [
+            "---",
+            "",
+            f"## Profile v{data['profile_version']} · {data['generated_at']}",
+            "",
+            f"- **Project:** `{data['project_id']}`",
+            f"- **Session / run:** `{data['session_id']}` / `{data['run_id']}`",
+            f"- **Provider / model:** {data['provider'] or '—'} / "
+            f"{data['model'] or '—'}",
+            f"- **Run status:** {data['run_status'] or '—'}",
+            f"- **Digest tokens:** {data['token_estimate']}",
+            "",
+            "### Constraints",
+            f"- **Budget ceilings:** {budget_bits}",
+            f"- **Provider fallback:** access_tier=`{access_tier}`; "
+            f"providers={provider_list}",
+            f"- **Service:** {service or '_(none)_'}",
+            f"- **Quality:** {quality or '_(none)_'}",
+            "",
+            "### Gateway attempts",
+        ]
 
         if data["attempts"]:
-            attempt_bits = "; ".join(
-                f"`{a['deployment_id']}`@{a['fallback_index']} → {a['outcome']}"
-                for a in data["attempts"]
+            lines.append(
+                "| Deployment | Fallback | Outcome | Latency ms | "
+                "Tokens (in/out) | Cost USD |"
             )
+            lines.append("|---|---|---|---|---|---|")
+            for a in data["attempts"]:
+                latency = a["latency_ms"] if a["latency_ms"] is not None else "—"
+                lines.append(
+                    f"| `{_md_cell(a['deployment_id'])}` "
+                    f"| {a['fallback_index']} "
+                    f"| {_md_cell(a['outcome'])} "
+                    f"| {latency} "
+                    f"| {a['tokens_in']}/{a['tokens_out']} "
+                    f"| {a['cost_usd']:.4f} |"
+                )
         else:
-            attempt_bits = "_(none)_"
+            lines.append("_No gateway attempts were recorded for this run._")
 
-        digest_line = (data["summary_text"] or "").strip().replace("\n", " ")
-        if not digest_line:
-            digest_line = "_(no digest)_"
-
-        block = (
-            f"\n### Profile v{data['profile_version']} — {data['generated_at']}\n"
-            f"- **Session / run:** `{data['session_id']}` / `{data['run_id']}`\n"
-            f"- **Budget ceilings:** {budget_bits}\n"
-            f"- **Providers:** {provider_bits}\n"
-            f"- **Gateway attempts:** {attempt_bits}\n"
-            f"- **Digest:** {digest_line}\n"
+        digest_line = (data["summary_text"] or "").strip()
+        lines.extend(
+            [
+                "",
+                "### Digest",
+                digest_line if digest_line else "_No session digest available._",
+                "",
+                "<details><summary>Profile snapshot JSON</summary>",
+                "",
+                "```json",
+                json.dumps(data["profile"], indent=2, sort_keys=True),
+                "```",
+                "",
+                "</details>",
+                "",
+            ]
         )
+        return "\n".join(lines)
 
+    def append_markdown(self, data: SessionReportData) -> None:
+        """Append one entry to the single rolling report file (thread-safe)."""
+        section = self.render_markdown(data)
         with self._md_lock:
-            self._ensure_design_log_heading()
-            with self._design_md.open("a", encoding="utf-8") as fh:
-                fh.write(block)
+            self._ensure_report_header()
+            with self._report_md.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + section)
 
-    def render_typst(self, data: SessionReportData) -> Path:
-        """Render the Jinja2 Typst template into ``reports/``."""
-        self._reports_dir.mkdir(parents=True, exist_ok=True)
-        safe_sid = "".join(
-            c if c.isalnum() or c in "-_" else "_" for c in data["session_id"]
-        )
-        out_name = f"session_{safe_sid}_v{data['profile_version']}.typ"
-        typ_path = self._reports_dir / out_name
-
-        profile_json = json.dumps(data["profile"], indent=2, sort_keys=True)
-        template = self._env.get_template(_TEMPLATE_NAME)
-        rendered = template.render(
-            report=data,
-            profile_json=profile_json,
-            budget=data["budget_ceilings"],
-            providers=data["provider_config"],
-        )
-        with self._lock:
-            typ_path.write_text(rendered, encoding="utf-8")
-        return typ_path
-
-    def compile_typst(self, typ_path: Path) -> Path | None:
-        """Run ``typst compile`` if the CLI is on PATH; never raise."""
-        exe = shutil.which("typst")
-        if not exe:
-            logger.info("typst CLI not on PATH; skipping PDF for %s", typ_path)
-            return None
-
-        pdf_path = typ_path.with_suffix(".pdf")
-        try:
-            proc = subprocess.Popen(
-                [exe, "compile", str(typ_path), str(pdf_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-        except FileNotFoundError:
-            logger.info("typst CLI disappeared from PATH; skipping PDF")
-            return None
-        except OSError:
-            logger.exception("Failed to spawn typst for %s", typ_path)
-            return None
-
-        try:
-            _stdout, stderr = proc.communicate(timeout=_TYPST_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            logger.warning("typst compile timed out for %s", typ_path)
-            return None
-
-        if proc.returncode != 0:
-            logger.warning(
-                "typst compile failed code=%s stderr=%s",
-                proc.returncode,
-                (stderr or "").strip()[:500],
-            )
-            return None
-
-        if not pdf_path.is_file():
-            logger.warning("typst reported success but PDF missing: %s", pdf_path)
-            return None
-
-        logger.info("Typst PDF written %s", pdf_path)
-        return pdf_path
-
-    def _ensure_design_log_heading(self) -> None:
-        if not self._design_md.is_file():
-            self._design_md.write_text(
-                f"# Wait-Time Optimizer — UI Design\n\n{_DESIGN_LOG_HEADING}\n",
-                encoding="utf-8",
-            )
+    def _ensure_report_header(self) -> None:
+        if self._report_md.is_file():
             return
-        text = self._design_md.read_text(encoding="utf-8")
-        if _DESIGN_LOG_HEADING in text:
-            return
-        suffix = "" if text.endswith("\n") else "\n"
-        with self._design_md.open("a", encoding="utf-8") as fh:
-            fh.write(f"{suffix}\n{_DESIGN_LOG_HEADING}\n")
+        self._report_md.parent.mkdir(parents=True, exist_ok=True)
+        self._report_md.write_text(
+            f"{_REPORT_TITLE}\n\n{_REPORT_INTRO}\n",
+            encoding="utf-8",
+        )

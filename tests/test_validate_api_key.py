@@ -52,7 +52,38 @@ def test_validate_lockdown_blocks(db: DatabaseManager) -> None:
         gw.validate_api_key("google", "AIzaSyDummyKeyForTestOnly123456")
 
 
+def test_validate_free_provider_success(db: DatabaseManager) -> None:
+    gw = _gateway(db)
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = _FakeResp(200)
+
+    with patch("httpx.Client", return_value=fake_client):
+        gw.validate_api_key("groq", "gsk-free-token-abcdefghij")
+
+    url, kwargs = fake_client.get.call_args
+    # Header-based auth against Groq's OpenAI-compatible models endpoint.
+    assert "groq.com" in url[0]
+    assert kwargs["headers"]["Authorization"].startswith("Bearer ")
+
+
+def test_validate_openrouter_uses_auth_endpoint(db: DatabaseManager) -> None:
+    gw = _gateway(db)
+    fake_client = MagicMock()
+    fake_client.__enter__.return_value = fake_client
+    fake_client.__exit__.return_value = False
+    fake_client.get.return_value = _FakeResp(200)
+
+    with patch("httpx.Client", return_value=fake_client):
+        gw.validate_api_key("openrouter", "sk-or-token-abcdefghij")
+
+    url, _ = fake_client.get.call_args
+    # /models is public on OpenRouter, so a bad key must be probed via /auth/key.
+    assert url[0].endswith("/auth/key")
+
+
 def test_validate_unknown_provider(db: DatabaseManager) -> None:
     gw = _gateway(db)
     with pytest.raises(GatewayError, match="Unsupported"):
-        gw.validate_api_key("mistral", "x")
+        gw.validate_api_key("cohere", "x")

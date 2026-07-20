@@ -66,6 +66,10 @@ class UiBridge(QObject):
     profileSnapshotCreated = Signal(int)
     keyInvalid = Signal(str, str)
     keyStored = Signal(str)
+    # Tray/menu -> QML window control. The overlay hides to the tray while idle;
+    # these summon it (mode: "settings" | "session") or send it back.
+    panelRequested = Signal(str)
+    panelHidden = Signal()
 
     # Property notify
     _sessionPhaseNotify = Signal()
@@ -224,6 +228,14 @@ class UiBridge(QObject):
 
     def notify_snapshot(self, version: int) -> None:
         self.profileSnapshotCreated.emit(int(version))
+
+    def request_show(self, mode: str = "settings") -> None:
+        """Ask the QML overlay to show itself (invoked from the tray menu)."""
+        self.panelRequested.emit(str(mode or "settings"))
+
+    def request_hide(self) -> None:
+        """Ask the QML overlay to hide back to the tray."""
+        self.panelHidden.emit()
 
     def set_slider_catalog(self, rows: list[dict[str, Any]]) -> None:
         self._set_slider_catalog(rows)

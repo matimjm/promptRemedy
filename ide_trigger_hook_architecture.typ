@@ -49,7 +49,7 @@
 
 The three existing blueprints each begin their story with a wait already underway. The
 backend schema opens on an `llm_runs` row that is simply *there*; the UI storyboard
-expands the overlay "the moment a run is registered"; the prompt-assembly document
+surfaces the card "the moment a wait is detected"; the prompt-assembly document
 starts when the engineer "dispatches a new LLM run." All three quietly assume the same
 unstated prerequisite — that something announced the wait. This blueprint supplies it.
 
@@ -334,7 +334,7 @@ machine.
 
 #figure(
   dg-rect(
-    header: text(fill: white, weight: "bold")[Detected-wait event chain — external Cursor task to expanded overlay],
+    header: text(fill: white, weight: "bold")[Detected-wait event chain — external Cursor task to centered card],
     header-fill: luma(40),
     fill: luma(252),
     inset: (x: 12pt, y: 12pt),
@@ -401,16 +401,16 @@ machine.
         dg-row(
           gap: 0.7em,
           align-items: "center",
-          dg-rect([collapsed pill], fill: white),
+          dg-rect([hidden — in tray], fill: white),
           text(size: 13pt, fill: luma(90))[#sym.arrow.r],
-          dg-rect([overlay expands · run monitor forward], fill: white, status: green),
+          dg-rect([card appears at screen center · run monitor forward], fill: white, status: green),
         ),
       ),
     ),
   ),
   caption: [The full chain. The detector is the only new component; from the LangGraph box
     down, every step is machinery the sibling blueprints already specify. `waitEnded` runs
-    the same chain in reverse, collapsing the overlay once the wait concludes.],
+    the same chain in reverse, hiding the card back to the tray once the wait concludes.],
   kind: "diagram",
   supplement: [Figure],
 )
@@ -500,8 +500,8 @@ allow-listed: the workspace roots are directories the engineer has explicitly de
 plus Cursor's own well-known storage tree, so the listener can never quietly widen into
 general filesystem surveillance — a directory it was not told about is a directory it cannot
 see. And the trigger it produces is purely advisory: the worst a false positive can do is
-expand an overlay the engineer did not need, because the signal's only power is to open a
+surface a card the engineer did not need, because the signal's only power is to open a
 wait session, never to run code, edit a file, or command Cursor. A detector bug fails safe
 by construction — the blast radius of the entire subsystem is one spurious, dismissible
-panel — which is exactly the property that makes it acceptable to have it quietly watching
+card — which is exactly the property that makes it acceptable to have it quietly watching
 in the background of every coding session.

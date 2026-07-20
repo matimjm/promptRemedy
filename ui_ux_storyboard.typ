@@ -1,6 +1,7 @@
 // ui_ux_storyboard.typ — The Wait-Time Optimizer
 // UI/UX component storyboard: PySide6 + Qt Quick (QML) shell, FluentWinUI3 dark
-// style, presented as a borderless always-on-top overlay with a Mica backdrop.
+// style, presented as a tray-resident, opaque centered card that surfaces only
+// while a model wait is in flight.
 // Diagrams built with the `facade` package per project convention.
 
 #import "@preview/facade:0.1.0": *
@@ -22,12 +23,13 @@
 
 // Fluent-dark-inspired palette, so the component-tree figures read like the
 // dark UI they describe.
-#let ui-bg = rgb("#202020")       // window base — Mica fallback color
-#let ui-panel = rgb("#2b2b2b")    // layer fill: title bar, cards, chips
+#let ui-bg = rgb("#26262b")       // opaque card fill (reads as a foreground window)
+#let ui-panel = rgb("#2f2f34")    // layer fill: title bar, cards, chips
 #let ui-well = rgb("#1a1a1a")     // recessed wells: tracks, section headers
 #let ui-border = rgb("#3f3f3f")   // card / control stroke
+#let ui-edge = rgb("#57575d")     // crisp outer surface border
 #let ui-ink = rgb("#ffffff")      // text primary
-#let ui-muted = rgb("#9d9d9d")    // text secondary
+#let ui-muted = rgb("#a6a6ad")    // text secondary
 #let ui-accent = rgb("#60cdff")   // Fluent accent (light in dark theme)
 #let ui-on-accent = rgb("#0b2436") // text on accent fills
 #let ui-success = rgb("#6ccb5f")  // Fluent system success (dark theme)
@@ -79,23 +81,26 @@
   #v(0.2em)
   #text(size: 13pt)[UI/UX Component Storyboard]
   #v(0.1em)
-  #text(size: 9pt, fill: luma(100))[PySide6 · Qt Quick (QML) · FluentWinUI3 dark · Mica · borderless overlay — local · strict · robust]
+  #text(size: 9pt, fill: luma(100))[PySide6 · Qt Quick (QML) · FluentWinUI3 dark · opaque centered card · tray-resident — local · strict · robust]
 ]
 #v(1.2em)
 
 = Design Language and Aesthetic Rules
 
 The Wait-Time Optimizer is not an application the engineer switches to; it is a
-companion that lives at the edge of the screen while a long-running LLM coding prompt
-occupies their attention elsewhere. Every visual decision follows from that framing.
-The window is a compact, borderless, always-on-top overlay — no OS title bar, no menu
-bar, no resize chrome — rendered by the Qt Quick scene graph, which composites the
-whole surface on the GPU through Qt's RHI (Direct3D on Windows), so blur, translucency
-and motion cost nothing perceptible. It asks for seconds of attention at a time, so it
-must look calm at rest, legible at a glance, and it must *never* steal keyboard focus
-from the tool the engineer is actually working in. Focus is only acquired when the
-engineer clicks or tabs into the overlay deliberately, and `Esc` always collapses it
-back to an unobtrusive pill.
+companion that stays out of the way — resident in the system tray — until a
+long-running LLM coding prompt starts, then surfaces for the seconds of downtime and
+vanishes again. Every visual decision follows from that framing. While idle the window
+is not on screen at all; the moment a wait is detected it appears as a compact,
+borderless card at *screen center* — no OS title bar, no menu bar, no resize chrome —
+rendered by the Qt Quick scene graph, which composites the whole surface on the GPU
+through Qt's RHI (Direct3D on Windows), so motion costs nothing perceptible. It asks
+for seconds of attention at a time, so it must look calm, legible at a glance, and it
+must *never* steal keyboard focus from the tool the engineer is actually working in —
+as a `Qt.Tool` window it shows without stealing activation. Focus is acquired only when
+the engineer clicks or tabs into the card deliberately; `Esc` (or the close button)
+dismisses it back to the tray, and when the run finishes the card hides itself after a
+brief pause.
 
 The UI is declarative end to end: the scene is a tree of QML components whose
 properties are *bound*, never assigned imperatively. The Python side owns all state;
@@ -108,26 +113,35 @@ inherits the Fluent look without per-component styling:
 
 ```python
 import sys
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon  # QApplication: tray needs it
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
-app = QGuiApplication(sys.argv)
+app = QApplication(sys.argv)
+app.setQuitOnLastWindowClosed(False)        # tray-resident: hiding the card must not quit
 QQuickStyle.setStyle("FluentWinUI3")        # Material as cross-platform fallback
 
 engine = QQmlApplicationEngine()
 engine.rootContext().setContextProperty("bridge", ui_bridge)  # UiBridge(QObject)
 engine.load("qrc:/qml/Overlay.qml")
+
+tray = QSystemTrayIcon(icon, app)           # menu: Open/Settings · Start · End · Quit
+tray.show()                                 # the only always-present affordance
 sys.exit(app.exec())
 ```
 
 The window itself is frameless and transparent; the visible chrome — the 12 px
-radius, the border, the shadow — belongs to a root `Rectangle`, not to the OS:
+radius, the border — belongs to a root `Rectangle`, not to the OS. Its `visible` is a
+binding, not a constant: the card is shown while a session is active (or when summoned
+from the tray) and hidden otherwise, and it is positioned at screen center:
 
 ```qml
 ApplicationWindow {
     id: overlay
-    visible: true
+    // Hidden while idle; shown centered during a wait or when summoned.
+    visible: (sessionActive || panelOpen || doneLinger) && !userHidden
+    x: Math.round((Screen.width  - width)  / 2)
+    y: Math.round((Screen.height - height) / 2.3)
     color: "transparent"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
@@ -135,19 +149,19 @@ ApplicationWindow {
         id: surface
         anchors.fill: parent
         radius: 12
-        color: "#202020"          // opaque fallback when Mica is unavailable
-        border.color: "#3f3f3f"
+        color: "#26262b"          // opaque foreground fill — no translucency
+        border.color: "#57575d"   // crisp edge to lift it off any wallpaper
     }
 }
 ```
 
-On Windows 11 the surface goes one step further: after the window is created, its
-`winId()` is handed to `DwmSetWindowAttribute` with
-`DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW` (via `ctypes`), which lets the
-compositor paint the native Mica/acrylic blur behind the frameless window; `surface`
-then drops to a translucent tint so the desktop glows through. Where the backdrop API
-is unavailable — Windows 10, other platforms — the same tree renders over the opaque
-`#202020` base and nothing else changes. Color stays sparing and semantic: layer
+The surface is deliberately *opaque*. An earlier build tinted it translucent and asked
+the Windows compositor for a Mica/acrylic backdrop (`DWMWA_SYSTEMBACKDROP_TYPE =
+DWMSBT_TRANSIENTWINDOW` via `ctypes`); centered on a busy desktop that made the card
+read as part of the wallpaper rather than a foreground window, so the transient
+backdrop was removed. The card now paints a solid fill a step lighter than the desktop
+with a crisp border and reads unmistakably as a focused surface on every platform.
+Color stays sparing and semantic: layer
 fills a step lighter than the base for the title bar, cards and chips; recessed wells
 a step darker; text in Fluent's primary/secondary ramp (Segoe UI Variable, with
 Cascadia Mono reserved for values, units, hashes and identifiers). One accent —
@@ -173,11 +187,12 @@ the overlay should yield.
 = Overlay Shell — Visual Component Tree
 
 The scene tree is deliberately shallow: a frameless transparent `ApplicationWindow`,
-one rounded surface `Rectangle` that owns the backdrop, and a `ColumnLayout` dividing
-the overlay into the three permanent bands — title bar, content, status bar. The
-content band pairs a `TabBar` with a `StackLayout` whose `currentIndex` is bound to
-the bar, so exactly one panel is instantiated visibly at a time and switching is a
-single property change animated by a `Behavior`.
+one rounded surface `Rectangle` that owns the opaque fill and border, and a
+`ColumnLayout` dividing the card into the three permanent bands — title bar, content,
+status bar. The content band pairs a `TabBar` with a `StackLayout` whose `currentIndex`
+is bound to the bar, so exactly one of the four panels — Sliders, Questions, Run,
+Settings — is instantiated visibly at a time and switching is a single property change
+animated by a `Behavior`.
 
 #figure(
   dg-rect(
@@ -188,7 +203,7 @@ single property change animated by a `Behavior`.
     inset: (x: 10pt, y: 10pt),
     dg-rect(
       header: text(fill: ui-ink, weight: "bold", size: 8.5pt)[
-        `Rectangle #surface` — 12 px radius · Mica backdrop (fallback `#202020`) · GPU scene graph],
+        `Rectangle #surface` — 12 px radius · opaque fill `#26262b` · crisp border · GPU scene graph],
       header-fill: ui-well,
       fill: ui-bg,
       stroke: 0.8pt + ui-border,
@@ -210,8 +225,8 @@ single property change animated by a `Behavior`.
             ui-node([`Label` "Wait-Time Optimizer" #linebreak() #ui-note[body-strong ramp]]),
             text(fill: ui-muted, size: 8pt)[#sym.arrow.l `Item Layout.fillWidth` #sym.arrow.r],
             ui-node([pin #linebreak() #ui-note[ToolButton checkable]]),
-            ui-node([collapse]),
-            ui-node([close #linebreak() #ui-note[ToolButton flat]]),
+            ui-node([hide → tray #linebreak() #ui-note[minimize]]),
+            ui-node([close → tray #linebreak() #ui-note[hides, not quit]]),
           ),
         ),
         dg-rect(
@@ -232,6 +247,7 @@ single property change animated by a `Behavior`.
                 stroke: 0.5pt + ui-accent,
               ),
               ui-node([Run #linebreak() #ui-note[TabButton]]),
+              ui-node([Settings #linebreak() #ui-note[TabButton]]),
             ),
             dg-row(
               gap: 0.6em,
@@ -239,6 +255,7 @@ single property change animated by a `Behavior`.
               ui-node([Slider panel #linebreak() #ui-note[§ 3.1]]),
               ui-node([MCQ panel #linebreak() #ui-note[§ 3.2]]),
               ui-node([Run monitor #linebreak() #ui-note[§ 3.3]]),
+              ui-node([Settings panel #linebreak() #ui-note[§ 3.4]]),
             ),
           ),
         ),
@@ -539,6 +556,112 @@ property on it is a binding on bridge signals, and it invokes nothing.
   supplement: [Figure],
 )
 
+== Settings Panel — Provider Tokens
+
+The Settings panel is where the app's zero-cost promise is made concrete, and its
+premise is inverted from the usual bring-your-own-key dialog: the *free* providers come
+first. A "Free API tokens — recommended" section lists Groq, Google Gemini, OpenRouter
+and Mistral — each reachable with a no-cost signup token, no credit card — above a
+smaller "Paid — optional" section for Anthropic and OpenAI. Every row is a `Repeater`
+delegate over the bridge's `apiKeyStatuses` model, split by the row's `tier` field: a
+`FREE` badge, a `configured` status, a password `TextField`, `Save` / `Clear` buttons
+and a "Get token ↗" link — a rich-text `Label` that opens the signup page through
+`Qt.openUrlExternally` — make each provider self-explanatory. A key is validated with
+one authenticated request, then handed to the Windows Credential Manager through
+`keyring`; it is never written to SQLite or a config file and never echoed back. Above
+the tiers a `ComboBox` bound to `providerProfiles` switches the whole routing profile
+in one gesture, with `test-free` — the guaranteed zero-cost path — as the default. This
+panel is the one surface summoned deliberately from the tray rather than by a wait, so
+`sessionActive` need not hold for the card to show.
+
+#figure(
+  dg-rect(
+    header: text(fill: ui-ink, weight: "bold", size: 8.5pt)[
+      Settings panel — `ScrollView` → `ColumnLayout` · free-first tokens · routing `ComboBox`],
+    header-fill: ui-well,
+    fill: ui-bg,
+    stroke: 0.8pt + ui-edge,
+    radius: 8pt,
+    inset: (x: 10pt, y: 10pt),
+    dg-col(
+      gap: 0.55em,
+      align-items: "stretch",
+      dg-rect(
+        fill: ui-panel,
+        stroke: 0.5pt + ui-border,
+        dg-row(
+          gap: 0.6em,
+          align-items: "center",
+          text(fill: ui-muted, size: 8pt)[Provider routing],
+          dg-rect(
+            text(fill: ui-ink, size: 8.5pt)[`test-free` #sym.triangle.b.small #h(3pt) #ui-note[zero-cost default]],
+            fill: ui-well,
+            stroke: 0.5pt + ui-border,
+          ),
+        ),
+      ),
+      dg-rect(
+        header: text(fill: ui-success, size: 8pt, weight: "bold")[Free API tokens — recommended (no cost)],
+        header-fill: ui-well,
+        fill: ui-panel,
+        stroke: 0.5pt + ui-border,
+        dg-col(
+          gap: 0.4em,
+          align-items: "stretch",
+          dg-rect(
+            fill: ui-panel,
+            stroke: 0.5pt + ui-border,
+            dg-row(
+              gap: 0.55em,
+              align-items: "center",
+              text(fill: ui-ink, size: 8.5pt)[Groq],
+              dg-rect(text(fill: ui-on-accent, size: 7pt, weight: "bold")[FREE],
+                fill: ui-success, stroke: 0.5pt + ui-success, inset: (x: 4pt, y: 1pt)),
+              ui-chip([`••••••` paste key]),
+              dg-rect(text(fill: ui-on-accent, size: 8pt)[Save], fill: ui-accent, stroke: 0.5pt + ui-accent),
+              text(fill: ui-accent, size: 8pt)[Get token ↗],
+            ),
+          ),
+          dg-rect(
+            fill: ui-panel,
+            stroke: 0.5pt + ui-border,
+            dg-row(
+              gap: 0.55em,
+              align-items: "center",
+              text(fill: ui-ink, size: 8.5pt)[Google Gemini],
+              dg-rect(text(fill: ui-on-accent, size: 7pt, weight: "bold")[FREE],
+                fill: ui-success, stroke: 0.5pt + ui-success, inset: (x: 4pt, y: 1pt)),
+              text(fill: ui-success, size: 8pt)[Configured],
+              dg-rect(text(fill: ui-muted, size: 8pt)[Clear], fill: ui-well, stroke: 0.5pt + ui-border),
+            ),
+          ),
+          align(center, text(fill: ui-muted, size: 8pt)[#sym.dots.v #h(3pt)
+            #ui-note[OpenRouter · Mistral — one delegate per free `apiKeyStatuses` row]]),
+        ),
+      ),
+      dg-rect(
+        header: text(fill: ui-muted, size: 8pt, weight: "bold")[Paid providers — optional],
+        header-fill: ui-well,
+        fill: ui-panel,
+        stroke: 0.5pt + ui-border,
+        dg-row(
+          gap: 0.6em,
+          align-items: "center",
+          text(fill: ui-ink, size: 8.5pt)[Anthropic],
+          ui-chip([PAID]),
+          ui-chip([`••••••` paste key]),
+          text(fill: ui-muted, size: 8pt)[#sym.dots.h #h(3pt) OpenAI],
+        ),
+      ),
+    ),
+  ),
+  caption: [Settings panel storyboard. Free providers lead; each row carries a `FREE`
+    badge, a password field and a "Get token" link. Keys live in the Windows
+    Credential Manager, never in SQLite.],
+  kind: "diagram",
+  supplement: [Figure],
+)
+
 = The UI Bridge — Signals and Slots
 
 Moving the shell into PySide6 collapses the old two-process design into one: the
@@ -560,6 +683,7 @@ Connections {
     function onQuestionPayload(q)      { session.currentQuestion = q }
     function onRunStatusChanged(s)     { runMonitor.state = s }
     function onSessionPhaseChanged(p)  { overlay.phase = p }
+    function onPanelRequested(mode)    { overlay.panelOpen = true }   // tray → show
 }
 ```
 
@@ -605,6 +729,8 @@ Connections {
           #h(2pt) `sessionPhaseChanged(phase)`]),
         align(center, text(size: 7.5pt, fill: luma(60))[#text(size: 10pt, fill: luma(90), sym.arrow.l)
           #h(2pt) `profileSnapshotCreated(version)`]),
+        align(center, text(size: 7.5pt, fill: luma(60))[#text(size: 10pt, fill: luma(90), sym.arrow.l)
+          #h(2pt) `panelRequested(mode)` · `panelHidden()` #h(2pt) #text(fill: luma(120))[tray]]),
       ),
       dg-rect(
         header: text(fill: white, weight: "bold", size: 9pt)[Python backend — `wait_session_graph`],
@@ -632,30 +758,31 @@ Connections {
 The overlay's states are a direct projection of the LangGraph `phase` field, declared
 as QML `states` on the overlay root with `Transition`s between them, so the UI never
 invents state of its own and every phase change arrives as one animated, interruptible
-motion. While the session is `IDLE` there is nothing on screen but a collapsed pill in
-the corner. The moment a run is registered the pill expands into the overlay with the
-run monitor forward (`WAITING`), and when the orchestrator selects a question the
-content band slides to the appropriate panel (`ASKING`) — sliders for a continuous
+motion. While the session is `IDLE` there is nothing on screen at all — the app rests
+in the system tray. The moment a wait is detected the card appears at screen center
+with the run monitor forward (`WAITING`), and when the orchestrator selects a question
+the content band slides to the appropriate panel (`ASKING`) — sliders for a continuous
 item, a card for a categorical one. A commit puts the session briefly in `CAPTURING`,
 acknowledged by the row or card flash, and the loop returns to the monitor between
 questions. When the run reaches a terminal state or the queue empties, aggregation
 happens invisibly (`AGGREGATING` → `SNAPSHOT`) except for a single transient toast —
 "profile v8 saved" — and the ring turns green or red as the session closes (`DONE`).
-The overlay then waits, collapsed and silent, for the next long prompt.
+The card lingers for a couple of seconds so the outcome registers, then slips back to
+the tray to wait for the next long prompt.
 
 #table(
   columns: (auto, 1fr, auto),
   align: (left, left, left),
-  table.header([*Phase*], [*Overlay state*], [*Driven by*]),
-  [`IDLE`], [Collapsed pill; no panels instantiated.], [—],
-  [`WAITING`], [Overlay expanded, run monitor forward, ring indeterminate.],
-    [`runStatusChanged`],
+  table.header([*Phase*], [*Card state*], [*Driven by*]),
+  [`IDLE`], [Hidden to the system tray; window not shown.], [—],
+  [`WAITING`], [Card appears at screen center, run monitor forward, ring indeterminate.],
+    [`sessionPhaseChanged`],
   [`ASKING`], [Content band slides to slider panel or MCQ card.],
     [`questionPayload`],
   [`CAPTURING`], [Accent flash on the committed row / card.],
     [`sliderCommitted` · `mcqSelected`],
   [`AGGREGATING` / `SNAPSHOT`], [No panel change; toast "profile v#emph[N] saved".],
     [`profileSnapshotCreated`],
-  [`DONE`], [Ring turns green or red; overlay collapses after 10 s.],
+  [`DONE`], [Ring turns green or red; card lingers ~2.5 s, then hides to the tray.],
     [`sessionPhaseChanged`],
 )

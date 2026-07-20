@@ -51,8 +51,9 @@ route around them silently and account for every token it spends while doing so.
 The gateway therefore owns four responsibilities, and nothing else: *dispatch* (turn a
 sealed artifact plus a routing profile into a provider call), *failover* (retry,
 cool down, and re-route across the two provider tiers when a call fails), *credentials*
-(resolve BYOK API keys from the Windows Credential Locker at call time, never earlier
-and never onto disk), and *accounting* (record tokens, latency, and dollar cost for
+(resolve provider API keys — free-tier and BYOK alike — from the Windows Credential
+Locker at call time, never earlier and never onto disk), and *accounting* (record
+tokens, latency, and dollar cost for
 every attempt, successful or not, so the budget gate has real numbers to enforce).
 It sits between the LangGraph orchestrator and the outside world; no other component
 in the application is allowed to open a network connection to an LLM provider.
@@ -152,7 +153,20 @@ file.
           gap: 0.5em,
           align-items: "center",
           dg-rect(
-            header: text(size: 8pt, weight: "bold")[BYOK frontier tier — user's own keys],
+            header: text(size: 8pt, weight: "bold")[free open-endpoint tier — primary path · zero-cost · free signup token, no card],
+            header-fill: rgb("#ddd6fe"),
+            fill: white,
+            dg-row(
+              gap: 0.6em,
+              dg-rect(text(size: 8.5pt)[Groq], stroke: 0.5pt + luma(150)),
+              dg-rect(text(size: 8.5pt)[AI Studio #linebreak() free tier], stroke: 0.5pt + luma(150)),
+              dg-rect(text(size: 8.5pt)[OpenRouter #linebreak() `:free`], stroke: 0.5pt + luma(150)),
+              dg-rect(text(size: 8.5pt)[Mistral #linebreak() free tier], stroke: 0.5pt + luma(150)),
+            ),
+          ),
+          flow-arrow([fallback group: free pool exhausted #sym.arrow.b BYOK frontier (only when a key exists)]),
+          dg-rect(
+            header: text(size: 8pt, weight: "bold")[BYOK frontier tier — optional upgrade · user's own keys],
             header-fill: rgb("#ddd6fe"),
             fill: white,
             dg-row(
@@ -160,19 +174,6 @@ file.
               dg-rect(text(size: 8.5pt)[Anthropic #linebreak() Claude], stroke: 0.5pt + luma(150)),
               dg-rect(text(size: 8.5pt)[OpenAI #linebreak() ChatGPT], stroke: 0.5pt + luma(150)),
               dg-rect(text(size: 8.5pt)[Google #linebreak() Gemini], stroke: 0.5pt + luma(150)),
-            ),
-          ),
-          flow-arrow([fallback group: frontier exhausted #sym.arrow.b free pool]),
-          dg-rect(
-            header: text(size: 8pt, weight: "bold")[free open-endpoint tier — zero-config default, cost pinned to \$0],
-            header-fill: rgb("#ddd6fe"),
-            fill: white,
-            dg-row(
-              gap: 0.6em,
-              dg-rect(text(size: 8.5pt)[AI Studio #linebreak() free tier], stroke: 0.5pt + luma(150)),
-              dg-rect(text(size: 8.5pt)[Groq], stroke: 0.5pt + luma(150)),
-              dg-rect(text(size: 8.5pt)[OpenRouter #linebreak() `:free`], stroke: 0.5pt + luma(150)),
-              dg-rect(text(size: 8.5pt)[Mistral #linebreak() free tier], stroke: 0.5pt + luma(150)),
             ),
           ),
         ),
@@ -549,13 +550,13 @@ secrets live in the keyring and nowhere else.
 ```toml
 # providers.toml — routing metadata only; secrets live in the OS keyring
 
-[profiles.default]
-fallback_order = ["anthropic-frontier", "openai-frontier",
-                  "google-frontier", "gemini-free", "groq-free",
-                  "openrouter-free", "mistral-free"]
+[profiles.default]                    # free-first: paid frontier is last-resort
+fallback_order = ["groq-free", "gemini-free",
+                  "openrouter-free", "mistral-free",
+                  "anthropic-frontier", "openai-frontier", "google-frontier"]
 
-[profiles.test-free]                  # permanent zero-cost path
-fallback_order = ["gemini-free", "groq-free", "openrouter-free", "mistral-free"]
+[profiles.test-free]                  # permanent zero-cost path (the active default)
+fallback_order = ["groq-free", "gemini-free", "openrouter-free", "mistral-free"]
 
 [deployments.anthropic-frontier]
 provider = "anthropic"

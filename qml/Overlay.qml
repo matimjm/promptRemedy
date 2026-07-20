@@ -8,34 +8,36 @@ import AppTheme 1.0
 ApplicationWindow {
     id: overlay
 
-    property bool userCollapsed: false
+    // Tray-driven visibility. The window hides to the tray while idle and pops
+    // to screen center during a wait (or when summoned for settings).
+    property bool panelOpen: false       // summoned from the tray menu
+    property bool userHidden: false      // dismissed to the tray by the user
+    property bool doneLinger: false      // brief hold after a session finishes
     property bool pinned: true
     property bool toastVisible: false
     property string toastText: ""
     property color toastColor: Theme.ink
     property bool flashCommit: false
-    property bool doneCollapsed: false
     property bool settingsPinned: false
 
-    readonly property bool isPill: userCollapsed
-        || bridge.sessionPhase === "IDLE"
-        || (bridge.sessionPhase === "DONE" && doneCollapsed)
+    readonly property bool sessionActive: bridge.sessionPhase !== "IDLE"
 
-    width: isPill ? Theme.pillW : Theme.expandedW
-    height: isPill ? Theme.pillH : Theme.expandedH
-    x: Screen.width - width - Theme.screenMargin
-    y: Screen.height - height - Theme.screenMargin
-    visible: true
+    function hideToTray() {
+        overlay.userHidden = true
+        overlay.panelOpen = false
+    }
+
+    width: Theme.expandedW
+    height: Theme.expandedH
+    // Centered on the current screen -- the app is a focal card, not a corner
+    // overlay. Sits slightly above dead-center for better ergonomics.
+    x: Math.round((Screen.width - width) / 2)
+    y: Math.round((Screen.height - height) / 2.3)
+    visible: (sessionActive || panelOpen || doneLinger) && !userHidden
     color: "transparent"
     title: "Wait-Time Optimizer"
     flags: Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
 
-    Behavior on width {
-        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
-    }
-    Behavior on height {
-        NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
-    }
     Behavior on x {
         NumberAnimation { duration: Theme.animMs; easing.type: Easing.OutCubic }
     }
@@ -48,34 +50,47 @@ ApplicationWindow {
         property var currentQuestion: ({})
     }
 
-
     Connections {
         target: bridge
+        // Tab switching is driven by the question payload, not the phase:
+        // the ASKING phase signal always lands before onQuestionPayload, so
+        // deciding there would use the previous question's kind (or none).
         function onQuestionPayload(q) {
             session.currentQuestion = q
+            if (overlay.settingsPinned)
+                return
+            if (q && q.kind === "mcq")
+                tabs.currentIndex = 1
+            else if (q && q.kind === "slider")
+                tabs.currentIndex = 0
         }
         function onRunStatusChanged(s) {
             runMonitor.runState = s
         }
         function onSessionPhaseChanged(p) {
-            if (p !== "DONE")
-                overlay.doneCollapsed = false
             if (p === "CAPTURING")
                 overlay.flashCommit = true
+            // A fresh wait always pops the panel back up, cancelling any
+            // lingering "done" hold or manual dismissal.
+            if (p === "WAITING") {
+                overlay.userHidden = false
+                overlay.doneLinger = false
+            }
+            // Hold the finished panel briefly, then let it slip back to tray.
+            if (p === "DONE") {
+                overlay.doneLinger = true
+                doneLingerTimer.restart()
+            }
+            if (p === "DONE" || p === "IDLE")
+                session.currentQuestion = ({})
             if (overlay.settingsPinned)
                 return
-            if (p === "ASKING"
-                && session.currentQuestion
-                && session.currentQuestion.kind === "mcq")
-                tabs.currentIndex = 1
-            else if (p === "ASKING"
-                && session.currentQuestion
-                && session.currentQuestion.kind === "slider")
-                tabs.currentIndex = 0
-            else if (p === "WAITING"
-                || p === "DONE"
+            if (p === "DONE"
                 || p === "AGGREGATING"
                 || p === "SNAPSHOT")
+                tabs.currentIndex = 2
+            else if (p === "WAITING"
+                && !(session.currentQuestion && session.currentQuestion.kind))
                 tabs.currentIndex = 2
         }
         function onProfileSnapshotCreated(version) {
@@ -96,6 +111,16 @@ ApplicationWindow {
             overlay.toastVisible = true
             toastTimer.restart()
         }
+        // Tray -> window control.
+        function onPanelRequested(mode) {
+            overlay.userHidden = false
+            overlay.panelOpen = true
+            if (mode === "settings")
+                tabs.currentIndex = 3
+        }
+        function onPanelHidden() {
+            overlay.panelOpen = false
+        }
     }
 
     Timer {
@@ -112,15 +137,14 @@ ApplicationWindow {
     }
 
     Timer {
-        id: doneHold
-        interval: 10000
-        running: bridge.sessionPhase === "DONE" && !overlay.doneCollapsed
-        onTriggered: overlay.doneCollapsed = true
+        id: doneLingerTimer
+        interval: 2500
+        onTriggered: overlay.doneLinger = false
     }
 
     Shortcut {
         sequences: ["Escape"]
-        onActivated: overlay.userCollapsed = true
+        onActivated: overlay.hideToTray()
     }
 
     // ----- Reusable components -----
@@ -383,57 +407,117 @@ ApplicationWindow {
         }
     }
 
+    // A provider key card (used for both the free and paid Settings groups).
+    component KeyCard: Rectangle {
+        id: keyRow
+        required property var modelData
+        Layout.fillWidth: true
+        implicitHeight: keyCol.implicitHeight + 16
+        radius: Theme.cardRadius
+        color: Theme.panel
+        border.color: keyRow.modelData.tier === "free" ? Theme.freeTag : Theme.border
+
+        property string draftKey: ""
+
+        ColumnLayout {
+            id: keyCol
+            anchors.fill: parent
+            anchors.margins: 8
+            spacing: 6
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: keyRow.modelData.label || keyRow.modelData.provider
+                    color: Theme.ink
+                    font.pixelSize: 13
+                    Layout.fillWidth: true
+                }
+                Label {
+                    text: keyRow.modelData.tier === "free" ? "FREE" : "PAID"
+                    color: keyRow.modelData.tier === "free" ? Theme.inkOnAccent : Theme.muted
+                    padding: 3
+                    background: Rectangle {
+                        radius: 4
+                        color: keyRow.modelData.tier === "free" ? Theme.freeTag : "transparent"
+                        border.color: keyRow.modelData.tier === "free" ? "transparent" : Theme.border
+                    }
+                    font.pixelSize: 9
+                    font.bold: true
+                }
+                Label {
+                    text: keyRow.modelData.configured ? "Configured" : "Not set"
+                    color: keyRow.modelData.configured ? Theme.success : Theme.muted
+                    font.pixelSize: 11
+                }
+            }
+
+            Label {
+                text: keyRow.modelData.hint || ""
+                visible: text.length > 0
+                color: Theme.muted
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            TextField {
+                id: keyField
+                Layout.fillWidth: true
+                placeholderText: "Paste API key…"
+                echoMode: TextInput.Password
+                color: Theme.ink
+                onTextChanged: keyRow.draftKey = text
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    text: "Save"
+                    highlighted: true
+                    enabled: keyRow.draftKey.length > 0
+                    onClicked: {
+                        bridge.storeApiKey(keyRow.modelData.provider, keyRow.draftKey)
+                        keyField.text = ""
+                        keyRow.draftKey = ""
+                    }
+                }
+                Button {
+                    text: "Clear"
+                    flat: true
+                    enabled: keyRow.modelData.configured
+                    onClicked: bridge.clearApiKey(keyRow.modelData.provider)
+                }
+                Item { Layout.fillWidth: true }
+                Label {
+                    visible: (keyRow.modelData.signup_url || "").length > 0
+                    text: '<a href="' + (keyRow.modelData.signup_url || "") + '">Get token ↗</a>'
+                    textFormat: Text.RichText
+                    linkColor: Theme.accent
+                    font.pixelSize: 11
+                    onLinkActivated: function (link) { Qt.openUrlExternally(link) }
+                }
+            }
+        }
+    }
+
     // ----- Surface -----
 
     Rectangle {
         id: surface
         anchors.fill: parent
         radius: Theme.surfaceRadius
-        color: Qt.platform.os === "windows" ? Qt.rgba(0.125, 0.125, 0.125, 0.82) : Theme.bg
-        border.color: Theme.border
+        // Opaque foreground card (the old 0.82-alpha fill read as a desktop
+        // backdrop). A crisp lighter border lifts it off any wallpaper.
+        color: Theme.surface
+        border.color: Theme.surfaceBorder
+        border.width: 1
         clip: true
-
-        // Collapsed pill content
-        MouseArea {
-            anchors.fill: parent
-            visible: overlay.isPill
-            onClicked: {
-                if (bridge.sessionPhase === "IDLE" || bridge.sessionPhase === "DONE") {
-                    bridge.startWaitSession()
-                    overlay.userCollapsed = false
-                    overlay.doneCollapsed = false
-                } else {
-                    overlay.userCollapsed = false
-                }
-            }
-            RowLayout {
-                anchors.fill: parent
-                anchors.margins: 10
-                spacing: 8
-                Rectangle {
-                    Layout.preferredWidth: 10
-                    Layout.preferredHeight: 10
-                    radius: 5
-                    color: bridge.sessionPhase === "DONE"
-                        ? (bridge.runStatusText === "succeeded" ? Theme.success : Theme.danger)
-                        : Theme.accent
-                }
-                Label {
-                    text: (bridge.sessionPhase === "IDLE" || bridge.sessionPhase === "DONE")
-                        ? "Start session"
-                        : "Wait-Time Optimizer"
-                    color: Theme.ink
-                    font.pixelSize: 12
-                    Layout.fillWidth: true
-                }
-            }
-        }
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 10
+            anchors.margins: 12
             spacing: 8
-            visible: !overlay.isPill
 
             // Title bar
             Rectangle {
@@ -479,12 +563,12 @@ ApplicationWindow {
                     ToolButton {
                         text: "—"
                         flat: true
-                        onClicked: overlay.userCollapsed = true
+                        onClicked: overlay.hideToTray()
                     }
                     ToolButton {
                         text: "✕"
                         flat: true
-                        onClicked: Qt.quit()
+                        onClicked: overlay.hideToTray()
                     }
                 }
 
@@ -496,6 +580,7 @@ ApplicationWindow {
 
             TabBar {
                 id: tabs
+                objectName: "tabs"
                 Layout.fillWidth: true
                 onCurrentIndexChanged: {
                     overlay.settingsPinned = (currentIndex === 3)
@@ -520,7 +605,7 @@ ApplicationWindow {
                 ScrollView {
                     clip: true
                     ColumnLayout {
-                        width: overlay.width - 40
+                        width: overlay.width - 48
                         spacing: 10
                         Repeater {
                             model: bridge.sliderCatalog
@@ -557,22 +642,24 @@ ApplicationWindow {
                     }
                 }
 
-                // BYOK Settings
+                // Settings: free-first provider tokens + routing profile
                 ScrollView {
                     clip: true
                     ColumnLayout {
-                        width: overlay.width - 40
+                        width: overlay.width - 48
                         spacing: 12
 
                         Label {
-                            text: "Provider profile"
+                            text: "Provider routing"
                             color: Theme.ink
                             font.pixelSize: 14
                             font.bold: true
                         }
                         Label {
                             Layout.fillWidth: true
-                            text: "Routing profile from providers.toml. test-free is the zero-cost default."
+                            text: "Free public endpoints are the default — no paid key "
+                                + "required. “test-free” is the guaranteed "
+                                + "zero-cost route."
                             color: Theme.muted
                             font.pixelSize: 11
                             wrapMode: Text.WordWrap
@@ -620,85 +707,49 @@ ApplicationWindow {
                             }
                         }
 
+                        // ---- Free tier (recommended) ----
                         Label {
-                            text: "API keys"
+                            text: "Free API tokens — recommended"
                             color: Theme.ink
                             font.pixelSize: 14
                             font.bold: true
                         }
                         Label {
                             Layout.fillWidth: true
-                            text: "Keys stay in Windows Credential Manager. Status only — secrets are never shown again."
+                            text: "Each free provider needs a no-cost signup token (no "
+                                + "credit card). Paste one and it becomes your primary, "
+                                + "zero-cost path. Keys stay in Windows Credential Manager."
                             color: Theme.muted
                             font.pixelSize: 11
                             wrapMode: Text.WordWrap
                         }
-
                         Repeater {
-                            model: bridge.apiKeyStatuses
-                            delegate: Rectangle {
-                                id: keyRow
-                                required property var modelData
-                                Layout.fillWidth: true
-                                implicitHeight: keyCol.implicitHeight + 16
-                                radius: Theme.cardRadius
-                                color: Theme.panel
-                                border.color: Theme.border
+                            model: bridge.apiKeyStatuses.filter(function (r) {
+                                return r.tier === "free"
+                            })
+                            delegate: KeyCard {}
+                        }
 
-                                property string draftKey: ""
-
-                                ColumnLayout {
-                                    id: keyCol
-                                    anchors.fill: parent
-                                    anchors.margins: 8
-                                    spacing: 8
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        Label {
-                                            text: keyRow.modelData.label || keyRow.modelData.provider
-                                            color: Theme.ink
-                                            font.pixelSize: 13
-                                            Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            text: keyRow.modelData.configured ? "Configured" : "Not set"
-                                            color: keyRow.modelData.configured ? Theme.success : Theme.muted
-                                            font.pixelSize: 11
-                                        }
-                                    }
-
-                                    TextField {
-                                        id: keyField
-                                        Layout.fillWidth: true
-                                        placeholderText: "Paste API key…"
-                                        echoMode: TextInput.Password
-                                        color: Theme.ink
-                                        onTextChanged: keyRow.draftKey = text
-                                    }
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        Button {
-                                            text: "Save"
-                                            highlighted: true
-                                            enabled: keyRow.draftKey.length > 0
-                                            onClicked: {
-                                                bridge.storeApiKey(keyRow.modelData.provider, keyRow.draftKey)
-                                                keyField.text = ""
-                                                keyRow.draftKey = ""
-                                            }
-                                        }
-                                        Button {
-                                            text: "Clear"
-                                            flat: true
-                                            enabled: keyRow.modelData.configured
-                                            onClicked: bridge.clearApiKey(keyRow.modelData.provider)
-                                        }
-                                        Item { Layout.fillWidth: true }
-                                    }
-                                }
-                            }
+                        // ---- Paid tier (optional) ----
+                        Label {
+                            text: "Paid providers — optional"
+                            color: Theme.ink
+                            font.pixelSize: 14
+                            font.bold: true
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: "Only needed for frontier models. Billed by the "
+                                + "provider — leave blank to stay entirely free."
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+                        Repeater {
+                            model: bridge.apiKeyStatuses.filter(function (r) {
+                                return r.tier !== "free"
+                            })
+                            delegate: KeyCard {}
                         }
                     }
                 }

@@ -32,6 +32,10 @@ htmlcov/
 .env
 .env.*
 
+# Generated session report log (single rolling Markdown file)
+session_reports.md
+reports/
+
 # IDE / OS
 .idea/
 .vscode/

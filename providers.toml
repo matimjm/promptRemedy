@@ -5,19 +5,22 @@ deployment = "gemini-embed"
 dimensions = 768
 
 [profiles.default]
+# Free-first: zero-cost deployments lead; paid frontier models are last-resort
+# fallbacks that only run when a BYOK key exists and the budget gate has room.
 fallback_order = [
+  "groq-free",
+  "gemini-free",
+  "openrouter-free",
+  "mistral-free",
   "anthropic-frontier",
   "openai-frontier",
   "google-frontier",
-  "gemini-free",
-  "groq-free",
-  "openrouter-free",
-  "mistral-free",
 ]
 
 [profiles.test-free]
-# Permanent zero-cost path (CLAUDE.md / api_gateway_architecture)
-fallback_order = ["gemini-free", "groq-free", "openrouter-free", "mistral-free"]
+# Permanent zero-cost path (CLAUDE.md / api_gateway_architecture). Never add a
+# priced deployment here -- this is the guaranteed no-cost route.
+fallback_order = ["groq-free", "gemini-free", "openrouter-free", "mistral-free"]
 
 [deployments.gemini-embed]
 provider = "google"

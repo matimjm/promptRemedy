@@ -850,16 +850,18 @@ class GatewayService:
         return str(secret)
 
     def validate_api_key(self, provider: str, key: str) -> None:
-        """Cheap authenticated models-list ping; does not write the keyring.
+        """Cheap authenticated ping that 401s on a bad key; no keyring write.
 
-        All providers authenticate via request headers -- never URL query
-        parameters, which leak into proxy logs and exception strings.
+        Covers the free-tier providers (Groq, OpenRouter, Mistral, Google) as
+        well as the paid BYOK ones. All providers authenticate via request
+        headers -- never URL query parameters, which leak into proxy logs and
+        exception strings.
         """
-        from .providers import BYOK_PROVIDERS
+        from .providers import KEY_PROVIDERS
 
         name = str(provider or "").strip().lower()
-        if name not in BYOK_PROVIDERS:
-            raise GatewayError(f"Unsupported BYOK provider: {provider}")
+        if name not in KEY_PROVIDERS:
+            raise GatewayError(f"Unsupported provider: {provider}")
         cleaned = str(key or "").strip()
         if not cleaned:
             raise GatewayError("API key must not be empty")
@@ -870,28 +872,13 @@ class GatewayService:
                 "Network policy LOCKDOWN blocked API key validation",
             )
 
+        url, headers = _validation_probe(name, cleaned)
+
         import httpx
 
         try:
             with httpx.Client(timeout=_COMPLETION_TIMEOUT_S) as client:
-                if name == "openai":
-                    resp = client.get(
-                        "https://api.openai.com/v1/models",
-                        headers={"Authorization": f"Bearer {cleaned}"},
-                    )
-                elif name == "anthropic":
-                    resp = client.get(
-                        "https://api.anthropic.com/v1/models",
-                        headers={
-                            "x-api-key": cleaned,
-                            "anthropic-version": "2023-06-01",
-                        },
-                    )
-                else:  # google
-                    resp = client.get(
-                        "https://generativelanguage.googleapis.com/v1beta/models",
-                        headers={"x-goog-api-key": cleaned},
-                    )
+                resp = client.get(url, headers=headers)
         except httpx.TimeoutException as exc:
             raise GatewayError(f"Validation timed out for {name}") from exc
         except httpx.HTTPError as exc:
@@ -1157,6 +1144,44 @@ def dispatch_scrubbed_prompt(
         update_run=update_run,
         messages=messages,
     )
+
+
+def _validation_probe(provider: str, key: str) -> tuple[str, dict[str, str]]:
+    """(url, headers) for a cheap authenticated GET that 401s on a bad key.
+
+    Header-based auth only. OpenRouter's ``/models`` is public, so its key is
+    probed against the authenticated ``/auth/key`` endpoint instead.
+    """
+    probes: dict[str, tuple[str, dict[str, str]]] = {
+        "openai": (
+            "https://api.openai.com/v1/models",
+            {"Authorization": f"Bearer {key}"},
+        ),
+        "anthropic": (
+            "https://api.anthropic.com/v1/models",
+            {"x-api-key": key, "anthropic-version": "2023-06-01"},
+        ),
+        "google": (
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"x-goog-api-key": key},
+        ),
+        "groq": (
+            "https://api.groq.com/openai/v1/models",
+            {"Authorization": f"Bearer {key}"},
+        ),
+        "mistral": (
+            "https://api.mistral.ai/v1/models",
+            {"Authorization": f"Bearer {key}"},
+        ),
+        "openrouter": (
+            "https://openrouter.ai/api/v1/auth/key",
+            {"Authorization": f"Bearer {key}"},
+        ),
+    }
+    probe = probes.get(provider)
+    if probe is None:
+        raise GatewayError(f"No validation endpoint for provider={provider}")
+    return probe
 
 
 def _openai_compatible_endpoint(dep: DeploymentSpec) -> tuple[str, str]:

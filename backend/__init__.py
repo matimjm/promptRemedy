@@ -76,6 +76,8 @@ from .prompt_assembly import (
 from .providers import (
     BYOK_PROVIDERS,
     DEFAULT_PROFILE,
+    FREE_PROVIDERS,
+    KEY_PROVIDERS,
     DeploymentSpec,
     EmbeddingConfig,
     ProfileSpec,
@@ -157,6 +159,8 @@ __all__ = [
     "EmbeddingConfig",
     "EpisodeItem",
     "EpochSummary",
+    "FREE_PROVIDERS",
+    "KEY_PROVIDERS",
     "FilesystemPathRecognizer",
     "GatewayAttemptRow",
     "GatewayError",
