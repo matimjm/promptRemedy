@@ -57,12 +57,19 @@ ApplicationWindow {
         // deciding there would use the previous question's kind (or none).
         function onQuestionPayload(q) {
             session.currentQuestion = q
-            if (overlay.settingsPinned)
-                return
-            if (q && q.kind === "mcq")
-                tabs.currentIndex = 1
-            else if (q && q.kind === "slider")
-                tabs.currentIndex = 0
+            // A live question is the app's primary event: it must surface even
+            // if the user dismissed the card to the tray (userHidden) or is
+            // parked on the Settings tab (settingsPinned). Suppressing it would
+            // strand the question on a hidden/background tab until the
+            // orchestrator's answer timeout (300s) fails the session. Switching
+            // the tab also clears settingsPinned via TabBar.onCurrentIndexChanged.
+            if (q && q.kind) {
+                overlay.userHidden = false
+                if (q.kind === "mcq")
+                    tabs.currentIndex = 1
+                else if (q.kind === "slider")
+                    tabs.currentIndex = 0
+            }
         }
         function onRunStatusChanged(s) {
             runMonitor.runState = s
@@ -568,7 +575,16 @@ ApplicationWindow {
                     ToolButton {
                         text: "✕"
                         flat: true
-                        onClicked: overlay.hideToTray()
+                        // With a tray, ✕ hides to it. Without one there is no
+                        // way to bring the window back, so ✕ must actually quit
+                        // -- otherwise the process survives with no UI to close
+                        // it. bridge.trayAvailable defaults true (hide-to-tray).
+                        onClicked: {
+                            if (bridge.trayAvailable)
+                                overlay.hideToTray()
+                            else
+                                Qt.quit()
+                        }
                     }
                 }
 

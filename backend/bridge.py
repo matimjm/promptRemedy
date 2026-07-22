@@ -78,6 +78,7 @@ class UiBridge(QObject):
     _apiKeyStatusesNotify = Signal()
     _providerProfilesNotify = Signal()
     _activeProviderProfileNotify = Signal()
+    _trayAvailableNotify = Signal()
 
     def __init__(
         self,
@@ -95,6 +96,10 @@ class UiBridge(QObject):
         self._api_key_statuses: list[dict[str, Any]] = []
         self._provider_profiles: list[dict[str, Any]] = []
         self._active_provider_profile = ""
+        # Whether a system tray exists. When False, the overlay's ✕ quits the
+        # app (there is no tray to restore a hidden window from). Defaults True
+        # so the hide-to-tray path is the default in tests/harnesses.
+        self._tray_available = True
         self._credentials: CredentialPort | None = None
         self._profiles: ProfilePort | None = None
         self._session: SessionPort | None = None
@@ -194,6 +199,23 @@ class UiBridge(QObject):
         notify=_activeProviderProfileNotify,
     )
 
+    def _get_tray_available(self) -> bool:
+        return self._tray_available
+
+    def _set_tray_available_prop(self, value: bool) -> None:
+        val = bool(value)
+        if val == self._tray_available:
+            return
+        self._tray_available = val
+        self._trayAvailableNotify.emit()
+
+    trayAvailable = Property(
+        bool,
+        _get_tray_available,
+        _set_tray_available_prop,
+        notify=_trayAvailableNotify,
+    )
+
     @property
     def answer_port(self) -> AnswerPort:
         return self._answers
@@ -236,6 +258,10 @@ class UiBridge(QObject):
     def request_hide(self) -> None:
         """Ask the QML overlay to hide back to the tray."""
         self.panelHidden.emit()
+
+    def set_tray_available(self, available: bool) -> None:
+        """Record whether a system tray exists (drives the ✕ quit fallback)."""
+        self._set_tray_available_prop(available)
 
     def set_slider_catalog(self, rows: list[dict[str, Any]]) -> None:
         self._set_slider_catalog(rows)

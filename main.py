@@ -198,12 +198,19 @@ def main() -> int:
 
     root = engine.rootObjects()[0]
 
-    if QSystemTrayIcon.isSystemTrayAvailable():
+    # Tell the overlay whether a tray exists. Without one, the ✕ button quits
+    # the app instead of hiding to a (non-existent) tray -- otherwise there is
+    # no UI path to close the process.
+    tray_available = QSystemTrayIcon.isSystemTrayAvailable()
+    bridge.set_tray_available(tray_available)
+
+    if tray_available:
         tray = _build_tray(app, bridge, root)
         app._tray = tray  # type: ignore[attr-defined] — keep a strong ref alive
     else:
         logger.warning(
-            "System tray unavailable; summoning the overlay for settings"
+            "System tray unavailable; summoning the overlay for settings "
+            "(the close button now quits the app)"
         )
         bridge.request_show("settings")
 

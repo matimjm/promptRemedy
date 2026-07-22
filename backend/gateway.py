@@ -1150,7 +1150,9 @@ def _validation_probe(provider: str, key: str) -> tuple[str, dict[str, str]]:
     """(url, headers) for a cheap authenticated GET that 401s on a bad key.
 
     Header-based auth only. OpenRouter's ``/models`` is public, so its key is
-    probed against the authenticated ``/auth/key`` endpoint instead.
+    probed against the authenticated key-info endpoint (``/api/v1/key``)
+    instead -- this returns 200 for a valid key (including free-tier keys) and
+    401 for a bad one.
     """
     probes: dict[str, tuple[str, dict[str, str]]] = {
         "openai": (
@@ -1174,7 +1176,7 @@ def _validation_probe(provider: str, key: str) -> tuple[str, dict[str, str]]:
             {"Authorization": f"Bearer {key}"},
         ),
         "openrouter": (
-            "https://openrouter.ai/api/v1/auth/key",
+            "https://openrouter.ai/api/v1/key",
             {"Authorization": f"Bearer {key}"},
         ),
     }
