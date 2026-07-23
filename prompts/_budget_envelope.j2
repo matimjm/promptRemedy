@@ -1,7 +1,0 @@
-{#- _budget_envelope.j2 — hard spending bounds; included only when answered -#}
-{% import "_macros.j2" as macros %}
-<budget_envelope rigidity="strict">
-{% for c in ctx.sliders.budget | sort(attribute="key") %}
-  {{ macros.constraint(c) }}
-{% endfor %}
-</budget_envelope>
