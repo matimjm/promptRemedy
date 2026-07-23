@@ -39,5 +39,5 @@ pythonpath = ["."]
 timeout = 60
 markers = [
   "slow: checkpointer / graph smoke (longer runtime)",
-  "qt: needs PySide6 offscreen (deferred)",
+  "qt: needs PySide6 offscreen + system EGL/GL libs (see CI apt step)",
 ]
