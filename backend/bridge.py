@@ -25,7 +25,14 @@ from .providers import (
     store_api_key,
 )
 
-__all__ = ["CredentialPort", "ProfilePort", "SessionPort", "UiBridge"]
+__all__ = [
+    "BudgetPort",
+    "ConsentPort",
+    "CredentialPort",
+    "ProfilePort",
+    "SessionPort",
+    "UiBridge",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +53,24 @@ class ProfilePort(Protocol):
     def active_provider_profile(self) -> str: ...
 
     def set_provider_profile(self, name: str) -> None: ...
+
+
+class BudgetPort(Protocol):
+    """Spend-ceiling read/write (SessionController -> app_settings)."""
+
+    def get_budget_limits(self) -> tuple[float, float]: ...
+
+    def set_budget_limits(
+        self, monthly_usd: float, daily_tokens_k: float
+    ) -> None: ...
+
+
+class ConsentPort(Protocol):
+    """Workspace-analysis egress consent (SessionController)."""
+
+    def workspace_egress_state(self) -> str: ...
+
+    def set_workspace_egress(self, enabled: bool) -> None: ...
 
 
 class SessionPort(Protocol):
@@ -71,14 +96,20 @@ class UiBridge(QObject):
     panelRequested = Signal(str)
     panelHidden = Signal()
 
+    # Prep progress. Emitted from the prep worker thread and reflected onto
+    # the properties by a queued slot, so QML only ever reads GUI-thread state.
+    prepStatusChanged = Signal(str, int)
+
     # Property notify
     _sessionPhaseNotify = Signal()
     _runStatusTextNotify = Signal()
-    _sliderCatalogNotify = Signal()
+    _prepStatusNotify = Signal()
     _apiKeyStatusesNotify = Signal()
     _providerProfilesNotify = Signal()
     _activeProviderProfileNotify = Signal()
     _trayAvailableNotify = Signal()
+    _budgetNotify = Signal()
+    _workspaceEgressNotify = Signal()
 
     def __init__(
         self,
@@ -92,7 +123,8 @@ class UiBridge(QObject):
         self._session_id = session_id
         self._session_phase = "IDLE"
         self._run_status_text = "idle"
-        self._slider_catalog: list[dict[str, Any]] = []
+        self._prep_status = ""
+        self._prep_questions_ready = 0
         self._api_key_statuses: list[dict[str, Any]] = []
         self._provider_profiles: list[dict[str, Any]] = []
         self._active_provider_profile = ""
@@ -100,8 +132,20 @@ class UiBridge(QObject):
         # app (there is no tray to restore a hidden window from). Defaults True
         # so the hide-to-tray path is the default in tests/harnesses.
         self._tray_available = True
+        # Placeholder ceilings until the first refreshBudget: QML may read the
+        # properties before a BudgetPort is bound, and $0 is the safe answer.
+        self._budget_monthly_usd = 0.0
+        self._budget_daily_tokens_k = 250.0
+        # Workspace-analysis consent, fail-closed until the backend confirms:
+        # "not enabled" and "not yet decided" are the honest pre-bootstrap
+        # values, so the UI shows the disclosure rather than a switch that
+        # claims to be on before anything has been read.
+        self._workspace_egress_enabled = False
+        self._workspace_egress_decided = False
         self._credentials: CredentialPort | None = None
         self._profiles: ProfilePort | None = None
+        self._budget: BudgetPort | None = None
+        self._consent: ConsentPort | None = None
         self._session: SessionPort | None = None
         self._workspace: str = ""
         self._ready = False
@@ -109,6 +153,7 @@ class UiBridge(QObject):
         self._stores_in_flight: set[str] = set()
         # Queued onto this QObject's thread when emitted from a worker.
         self.keyStored.connect(self._on_key_stored)
+        self.prepStatusChanged.connect(self._on_prep_status)
 
     # -- Properties -----------------------------------------------------------
 
@@ -140,18 +185,16 @@ class UiBridge(QObject):
         str, _get_run_status_text, _set_run_status_text_prop, notify=_runStatusTextNotify
     )
 
-    def _get_slider_catalog(self) -> list:
-        return list(self._slider_catalog)
+    def _get_prep_status(self) -> str:
+        return self._prep_status
 
-    def _set_slider_catalog(self, value: list) -> None:
-        self._slider_catalog = list(value or [])
-        self._sliderCatalogNotify.emit()
+    prepStatus = Property(str, _get_prep_status, notify=_prepStatusNotify)
 
-    sliderCatalog = Property(
-        "QVariantList",
-        _get_slider_catalog,
-        _set_slider_catalog,
-        notify=_sliderCatalogNotify,
+    def _get_prep_questions_ready(self) -> int:
+        return self._prep_questions_ready
+
+    prepQuestionsReady = Property(
+        int, _get_prep_questions_ready, notify=_prepStatusNotify
     )
 
     def _get_api_key_statuses(self) -> list:
@@ -216,6 +259,34 @@ class UiBridge(QObject):
         notify=_trayAvailableNotify,
     )
 
+    def _get_budget_monthly_usd(self) -> float:
+        return self._budget_monthly_usd
+
+    budgetMonthlyUsd = Property(
+        float, _get_budget_monthly_usd, notify=_budgetNotify
+    )
+
+    def _get_budget_daily_tokens_k(self) -> float:
+        return self._budget_daily_tokens_k
+
+    budgetDailyTokensK = Property(
+        float, _get_budget_daily_tokens_k, notify=_budgetNotify
+    )
+
+    def _get_workspace_egress_enabled(self) -> bool:
+        return self._workspace_egress_enabled
+
+    workspaceEgressEnabled = Property(
+        bool, _get_workspace_egress_enabled, notify=_workspaceEgressNotify
+    )
+
+    def _get_workspace_egress_decided(self) -> bool:
+        return self._workspace_egress_decided
+
+    workspaceEgressDecided = Property(
+        bool, _get_workspace_egress_decided, notify=_workspaceEgressNotify
+    )
+
     @property
     def answer_port(self) -> AnswerPort:
         return self._answers
@@ -230,6 +301,12 @@ class UiBridge(QObject):
 
     def bind_profiles(self, port: ProfilePort | None) -> None:
         self._profiles = port
+
+    def bind_budget(self, port: BudgetPort | None) -> None:
+        self._budget = port
+
+    def bind_consent(self, port: ConsentPort | None) -> None:
+        self._consent = port
 
     def bind_session(
         self, port: SessionPort | None, *, workspace: str = ""
@@ -263,8 +340,21 @@ class UiBridge(QObject):
         """Record whether a system tray exists (drives the ✕ quit fallback)."""
         self._set_tray_available_prop(available)
 
-    def set_slider_catalog(self, rows: list[dict[str, Any]]) -> None:
-        self._set_slider_catalog(rows)
+    def push_prep_status(self, text: str, ready: int = 0) -> None:
+        """Report analysis progress. Safe to call from the prep worker thread.
+
+        Only emits: the queued ``_on_prep_status`` slot does the property
+        write, so QML never reads a value mutated off the GUI thread.
+        """
+        self.prepStatusChanged.emit(str(text or ""), int(ready))
+
+    @Slot(str, int)
+    def _on_prep_status(self, text: str, ready: int) -> None:
+        if text == self._prep_status and ready == self._prep_questions_ready:
+            return
+        self._prep_status = text
+        self._prep_questions_ready = int(ready)
+        self._prepStatusNotify.emit()
 
     def set_api_key_statuses(self, rows: list[dict[str, Any]]) -> None:
         self._set_api_key_statuses(rows)
@@ -275,6 +365,33 @@ class UiBridge(QObject):
     def set_active_provider_profile(self, name: str) -> None:
         self._set_active_provider_profile_prop(name)
 
+    def set_budget_display(
+        self, monthly_usd: float, daily_tokens_k: float
+    ) -> None:
+        """Reflect the stored ceilings onto the QML-visible properties."""
+        monthly = float(monthly_usd)
+        daily = float(daily_tokens_k)
+        if (
+            monthly == self._budget_monthly_usd
+            and daily == self._budget_daily_tokens_k
+        ):
+            return
+        self._budget_monthly_usd = monthly
+        self._budget_daily_tokens_k = daily
+        self._budgetNotify.emit()
+
+    def set_workspace_egress(self, *, enabled: bool, decided: bool) -> None:
+        """Publish *confirmed* consent state (never the switch's own guess)."""
+        enabled_b, decided_b = bool(enabled), bool(decided)
+        if (enabled_b, decided_b) == (
+            self._workspace_egress_enabled,
+            self._workspace_egress_decided,
+        ):
+            return
+        self._workspace_egress_enabled = enabled_b
+        self._workspace_egress_decided = decided_b
+        self._workspaceEgressNotify.emit()
+
     # -- Slots (QML -> Python) ------------------------------------------------
 
     @Slot()
@@ -282,6 +399,8 @@ class UiBridge(QObject):
         self._ready = True
         self.refreshApiKeyStatuses()
         self.refreshProviderProfiles()
+        self.refreshBudget()
+        self.refreshWorkspaceEgress()
         logger.info("UiBridge uiReady")
 
     @Slot()
@@ -342,6 +461,74 @@ class UiBridge(QObject):
             reason = str(exc) or "Invalid profile"
             logger.warning("setProviderProfile failed name=%s: %s", name_s, reason)
             self.keyInvalid.emit("profile", reason)
+
+    @Slot()
+    def refreshBudget(self) -> None:
+        if self._budget is None:
+            return
+        try:
+            monthly, daily_k = self._budget.get_budget_limits()
+        except Exception:  # noqa: BLE001
+            logger.exception("refreshBudget failed")
+            return
+        self.set_budget_display(monthly, daily_k)
+
+    @Slot(float, float)
+    def setBudgetLimits(
+        self, monthly_usd: float, daily_tokens_k: float
+    ) -> None:
+        """Persist the spend ceilings. One app_settings row, no network, so
+        this runs inline like ``setProviderProfile`` rather than on a worker.
+        """
+        if self._budget is None:
+            self.keyInvalid.emit("budget", "Budget service not ready")
+            return
+        try:
+            self._budget.set_budget_limits(
+                float(monthly_usd), float(daily_tokens_k)
+            )
+            self.refreshBudget()
+            logger.info(
+                "setBudgetLimits monthly_usd=%.2f daily_tokens_k=%.0f",
+                float(monthly_usd),
+                float(daily_tokens_k),
+            )
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc) or "Invalid budget"
+            logger.warning("setBudgetLimits failed: %s", reason)
+            self.keyInvalid.emit("budget", reason)
+
+    @Slot()
+    def refreshWorkspaceEgress(self) -> None:
+        if self._consent is None:
+            return
+        try:
+            state = self._consent.workspace_egress_state()
+        except Exception:  # noqa: BLE001
+            logger.exception("refreshWorkspaceEgress failed")
+            return
+        self.set_workspace_egress(
+            enabled=state == "on", decided=state in ("on", "off")
+        )
+
+    @Slot(bool)
+    def setWorkspaceEgress(self, enabled: bool) -> None:
+        """Record the user's workspace-sharing decision (Settings / banner).
+
+        Fast SQLite only, so it stays on the GUI thread like
+        ``setProviderProfile``. The property is refreshed from the backend, not
+        from the argument: a privacy control must render confirmed state.
+        """
+        if self._consent is None:
+            self.keyInvalid.emit("workspace", "Settings service not ready")
+            return
+        try:
+            self._consent.set_workspace_egress(bool(enabled))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("setWorkspaceEgress failed")
+            self.keyInvalid.emit("workspace", str(exc) or "Could not save")
+            return
+        self.refreshWorkspaceEgress()
 
     @Slot(str, str)
     def storeApiKey(self, provider: str, key: str) -> None:
@@ -412,22 +599,6 @@ class UiBridge(QObject):
         except Exception as exc:  # noqa: BLE001
             logger.exception("clearApiKey failed provider=%s", provider_s)
             self.keyInvalid.emit(provider_s, str(exc))
-
-    @Slot(str, float)
-    def sliderCommitted(self, slider_key: str, value: float) -> None:
-        logger.debug("sliderCommitted key=%s value=%s", slider_key, value)
-        self.set_phase("CAPTURING")
-        try:
-            self._answers.push_answer(
-                self._session_id,
-                {
-                    "kind": "slider",
-                    "slider_key": slider_key,
-                    "value": float(value),
-                },
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception("Failed to push slider answer")
 
     @Slot(str, "QVariantList")
     def mcqSelected(self, question_id: str, option_ids: list) -> None:

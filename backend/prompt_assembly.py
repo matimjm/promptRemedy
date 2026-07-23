@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from xml.sax.saxutils import escape as _xml_escape
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
@@ -20,14 +20,15 @@ from .gateway import CompletionResult, GatewayService
 from .memory import MemoryManager, uuid7
 from .models import MemoryBundle
 from .privacy import PrivacyFirewall
+from .providers import DEFAULT_PROFILE
 
 __all__ = [
     "AssemblyError",
     "AssembledPrompt",
-    "ConstraintValue",
+    "KnowledgeFact",
     "PromptAssembler",
     "PromptContext",
-    "SliderGroups",
+    "ProviderContext",
     "TEMPLATE_SET_VERSION",
     "build_prompt_env",
     "default_prompts_root",
@@ -35,7 +36,19 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-TEMPLATE_SET_VERSION = "1.1.0"
+# saxutils.escape covers & < > only. XML also requires " to be escaped inside a
+# double-quoted attribute value, and every attribute in prompts/ is
+# double-quoted: a derived d7_domain question such as
+#   In widgetco, is "Widget Ledger" a component, a process, or a convention?
+# closed question="..." early and made ET.fromstring reject that project's
+# prompt permanently. ' is deliberately left literal -- no template uses
+# single-quoted attributes (test_prompt_assemble guards that), and &apos; on
+# every English apostrophe would corrupt the prose the model actually reads.
+_ATTR_ENTITIES = {'"': "&quot;"}
+
+# 2.1.0: attribute values escape "; <provider_context> now carries the active
+# routing profile instead of retired preference-MCQ tags.
+TEMPLATE_SET_VERSION = "2.1.0"
 _DEFAULT_USER_MESSAGE = "Acknowledge the project constraints."
 
 
@@ -44,22 +57,22 @@ class AssemblyError(Exception):
 
 
 @dataclass(frozen=True)
-class ConstraintValue:
-    """One answered slider constraint."""
+class KnowledgeFact:
+    """One thing the user told us about their codebase."""
 
-    key: str
-    label: str
-    value: float
-    unit: str | None
+    tag: str
+    question: str
+    answer: str
+    confidence: float
 
 
 @dataclass(frozen=True)
-class SliderGroups:
-    """Category buckets for template attribute access (``ctx.sliders.budget``)."""
+class ProviderContext:
+    """Where this app can actually send traffic, from providers.toml."""
 
-    budget: tuple[ConstraintValue, ...] = ()
-    service: tuple[ConstraintValue, ...] = ()
-    quality: tuple[ConstraintValue, ...] = ()
+    access_tier: str  # free_only | byok | mixed
+    profile: str  # routing profile name, e.g. test-free
+    providers: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -69,8 +82,8 @@ class PromptContext:
     project_name: str
     profile_version: int
     generated_at: str
-    sliders: SliderGroups
-    tags: dict[str, tuple[str, ...]]
+    providers: ProviderContext | None = None
+    knowledge: tuple[KnowledgeFact, ...] = ()
     memory: MemoryBundle | None = None
 
 
@@ -99,7 +112,10 @@ def build_prompt_env(template_root: Path) -> Environment:
         autoescape=False,
         auto_reload=False,
     )
-    env.filters["xml_escape"] = lambda v: _xml_escape(str(v))
+    # One always-safe filter, used at every site. A second attribute-only
+    # filter would only reintroduce the wrong-filter-at-one-site mistake that
+    # left question="..." unescaped in the first place.
+    env.filters["xml_escape"] = lambda v: _xml_escape(str(v), _ATTR_ENTITIES)
     env.globals["template_version"] = TEMPLATE_SET_VERSION
     return env
 
@@ -128,9 +144,11 @@ class PromptAssembler:
         template_root: Path | None = None,
         repo_root: Path | None = None,
         memory: MemoryManager | None = None,
+        routing: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._db = db
         self._memory = memory if memory is not None else MemoryManager(db)
+        self._routing = routing
         root = (
             Path(template_root).resolve()
             if template_root is not None
@@ -187,118 +205,28 @@ class PromptAssembler:
                         f"Invalid profile_json for project_id={project_id}"
                     ) from exc
 
-            answered_sliders = conn.execute(
+            knowledge_rows = conn.execute(
                 """
-                SELECT DISTINCT sr.slider_key
-                FROM slider_responses sr
-                JOIN wait_sessions ws ON ws.session_id = sr.session_id
-                JOIN llm_runs lr ON lr.run_id = ws.run_id
-                WHERE lr.project_id = ?
-                """,
-                (project_id,),
-            ).fetchall()
-            answered_keys = {str(r["slider_key"]) for r in answered_sliders}
-
-            defs = conn.execute(
-                """
-                SELECT slider_key, label, unit, category, default_value
-                FROM slider_definitions
-                WHERE active = 1
-                """
-            ).fetchall()
-            def_by_key = {str(r["slider_key"]): r for r in defs}
-
-            # Latest response value per key (fallback if snapshot lacks leaf).
-            latest_values: dict[str, float] = {}
-            for row in conn.execute(
-                """
-                SELECT sr.slider_key, sr.value, sr.answered_at
-                FROM slider_responses sr
-                JOIN wait_sessions ws ON ws.session_id = sr.session_id
-                JOIN llm_runs lr ON lr.run_id = ws.run_id
-                WHERE lr.project_id = ?
-                ORDER BY sr.answered_at ASC
-                """,
-                (project_id,),
-            ).fetchall():
-                latest_values[str(row["slider_key"])] = float(row["value"])
-
-            buckets: dict[str, list[ConstraintValue]] = {
-                "budget": [],
-                "service": [],
-                "quality": [],
-            }
-            for key in sorted(answered_keys):
-                meta = def_by_key.get(key)
-                if meta is None:
-                    continue
-                category = str(meta["category"])
-                if category not in buckets:
-                    continue
-                value = _resolve_slider_value(profile, category, key, latest_values)
-                if value is None:
-                    continue
-                unit = meta["unit"]
-                buckets[category].append(
-                    ConstraintValue(
-                        key=key,
-                        label=str(meta["label"]),
-                        value=float(value),
-                        unit=str(unit) if unit is not None else None,
-                    )
-                )
-
-            mcq_tags = conn.execute(
-                """
-                SELECT mq.category, mo.profile_tag
-                FROM mcq_responses mr
-                JOIN mcq_options mo ON mo.option_id = mr.option_id
-                JOIN mcq_questions mq ON mq.question_id = mr.question_id
-                JOIN wait_sessions ws ON ws.session_id = mr.session_id
-                JOIN llm_runs lr ON lr.run_id = ws.run_id
-                WHERE lr.project_id = ?
-                ORDER BY mq.category ASC, mo.profile_tag ASC
+                SELECT knowledge_tag, question_text, answer_label, confidence
+                FROM project_knowledge
+                WHERE project_id = ? AND status = 'active'
+                ORDER BY confidence DESC, knowledge_tag ASC, question_text ASC
+                LIMIT 20
                 """,
                 (project_id,),
             ).fetchall()
 
-        tags: dict[str, list[str]] = {}
-        for row in mcq_tags:
-            cat = str(row["category"])
-            tag = str(row["profile_tag"])
-            tags.setdefault(cat, [])
-            if tag not in tags[cat]:
-                tags[cat].append(tag)
-
-        # Snapshot providers only when MCQ answers exist for providers category.
-        if tags.get("providers") or any(
-            t in ("free_only", "byok", "mixed")
-            for vals in tags.values()
-            for t in vals
-        ):
-            providers = profile.get("providers")
-            if isinstance(providers, dict):
-                tier = providers.get("access_tier")
-                if tier:
-                    tags.setdefault("providers", [])
-                    if str(tier) not in tags["providers"]:
-                        tags["providers"].insert(0, str(tier))
-                plist = providers.get("providers")
-                if isinstance(plist, list):
-                    tags.setdefault("providers", [])
-                    for p in plist:
-                        s = str(p)
-                        if s and s not in tags["providers"]:
-                            tags["providers"].append(s)
-
-        frozen_tags = {
-            k: tuple(v) for k, v in sorted((k, v) for k, v in tags.items() if v)
-        }
-        sliders = SliderGroups(
-            budget=tuple(sorted(buckets["budget"], key=lambda c: c.key)),
-            service=tuple(sorted(buckets["service"], key=lambda c: c.key)),
-            quality=tuple(sorted(buckets["quality"], key=lambda c: c.key)),
+        knowledge = tuple(
+            KnowledgeFact(
+                tag=str(r["knowledge_tag"]),
+                question=str(r["question_text"]),
+                answer=str(r["answer_label"]),
+                confidence=float(r["confidence"]),
+            )
+            for r in knowledge_rows
         )
+
+        provider_ctx = self._provider_context(profile)
         try:
             memory = self._memory.retrieve_for_prompt(
                 project_id, query=query, token_budget=token_budget
@@ -310,9 +238,44 @@ class PromptAssembler:
             project_name=str(project["name"]),
             profile_version=profile_version,
             generated_at=generated_at,
-            sliders=sliders,
-            tags=frozen_tags,
+            providers=provider_ctx,
+            knowledge=knowledge,
             memory=memory,
+        )
+
+    def _provider_context(self, profile: dict[str, Any]) -> ProviderContext | None:
+        """Live routing profile first, snapshot providers bucket second.
+
+        The preference MCQs that used to answer "which tier?" are retired, so
+        this never consults mcq_responses again. A caller built without a
+        routing callable (tests, one-shot CLI assembly) still gets whatever the
+        last snapshot recorded, and a project with neither gets no block at all
+        rather than an invented tier.
+        """
+        bucket: Any = None
+        if self._routing is not None:
+            try:
+                bucket = self._routing()
+            except Exception as exc:  # noqa: BLE001 — never fail an assemble
+                logger.warning("Routing callable failed: %s", exc)
+                bucket = None
+        if not isinstance(bucket, dict):
+            bucket = profile.get("providers")
+        if not isinstance(bucket, dict):
+            return None
+        tier = str(bucket.get("access_tier") or "").strip()
+        if not tier:
+            return None
+        raw = bucket.get("providers")
+        names = (
+            tuple(str(p) for p in raw if str(p)) if isinstance(raw, list) else ()
+        )
+        # A pre-2.1 snapshot bucket has no "profile" key, and the only writer
+        # it could have had is the zero-cost seed in _empty_profile.
+        return ProviderContext(
+            access_tier=tier,
+            profile=str(bucket.get("profile") or DEFAULT_PROFILE),
+            providers=names,
         )
 
     def render(self, ctx: PromptContext) -> str:
@@ -430,18 +393,3 @@ class PromptAssembler:
             )
 
 
-def _resolve_slider_value(
-    profile: dict[str, Any],
-    category: str,
-    key: str,
-    latest_values: dict[str, float],
-) -> float | None:
-    bucket = profile.get(category)
-    if isinstance(bucket, dict) and key in bucket:
-        try:
-            return float(bucket[key])
-        except (TypeError, ValueError):
-            pass
-    if key in latest_values:
-        return latest_values[key]
-    return None

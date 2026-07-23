@@ -39,8 +39,8 @@
 = Purpose and Position in the Pipeline
 
 The blueprints so far describe a system with an excellent short-term memory and no
-long-term one. The backend schema captures every slider and MCQ answer as an append-only
-event and folds it into a versioned profile snapshot; the prompt assembly pipeline
+long-term one. The backend schema captures every MCQ answer as an append-only event and
+folds it into a versioned profile snapshot; the prompt assembly pipeline
 renders the *latest* snapshot into a sealed system prompt; the gateway dispatches that
 prompt and records where it went. Each of those stages reasons about the present tense.
 What none of them addresses is time: the Wait-Time Optimizer is used across weeks of
@@ -349,7 +349,7 @@ vectors are dropped and lazily re-embedded rather than mixed.
             fill: white,
             dg-col(
               gap: 0.4em,
-              dg-rect(text(size: 8.5pt)[slider / MCQ deltas → trait upsert], stroke: 0.5pt + luma(150)),
+              dg-rect(text(size: 8.5pt)[MCQ deltas → trait / knowledge upsert], stroke: 0.5pt + luma(150)),
               dg-rect(text(size: 8.5pt)[confirmation → confidence up], stroke: 0.5pt + luma(150)),
               dg-rect(text(size: 8.5pt)[contradiction → supersede], stroke: 0.5pt + luma(150)),
             ),
@@ -393,11 +393,14 @@ vectors are dropped and lazily re-embedded rather than mixed.
 
 Consolidation runs in two lanes because the inputs deserve different machinery. The
 *rule lane* handles everything structured, and structured answers are most of what this
-application collects. A slider answer maps to a trait by table-driven rules: the same
-`monthly_cost_ceiling` value confirmed again raises the matching trait's confidence
-along an asymptotic curve (each confirmation closes thirty percent of the remaining
-distance to 1.0) and stamps `last_confirmed`; a changed value is a contradiction, which
-supersedes the old trait and starts its successor at moderate confidence. This lane is
+application collects. The delta's `profile_tag` decides the lane: a namespaced tag
+(`architecture:single_module`) is a codebase answer and lands in `project_knowledge`,
+while the legacy preference vocabulary still folds into `project_traits`. Either way the
+same answer confirmed again raises confidence and stamps `last_confirmed`; a different
+answer to the same question supersedes its predecessor. Knowledge rows are deliberately
+exempt from decay — how a repository is laid out does not go stale on a timer — and a
+multi-select confirm writes one active row per selected option, superseding only rows
+from *earlier* sessions. This lane is
 pure Python over rows already in the database — instant, deterministic, and available
 offline, which is why the system's core memory never depends on a model call. The
 *reflection lane* handles what rules cannot: noticing that the last three Groq runs

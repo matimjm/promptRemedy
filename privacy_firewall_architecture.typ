@@ -612,3 +612,53 @@ a single outbound byte. Both are enforced at the same choke point the gateway al
 guards, both leave nothing sensitive at rest outside the OS's own vault, and both are
 visible in the interface at a glance — which, for a privacy control, is half the
 feature.
+
+= Workspace Analysis — Consent and Minimisation
+
+The firewall's two tiers answer *how* something leaves. Wait-session question
+generation raised a third question the tiers do not answer: *whether* a particular
+kind of content leaves at all. To write questions about the engineer's own
+repository, the upgrade lane must describe that repository to a third-party free
+endpoint. That is a category of egress the app had never performed before, and it
+sits under SCRUBBED_EGRESS — the default — where the two-tier model would have
+allowed it silently.
+
+Two controls close it, and they are deliberately different in kind.
+
+*Consent is a decision, not a notification.* `app_settings['workspace_analysis_egress']`
+gates the model lane, and it is three-state — `on`, `off`, absent — because
+"declined" and "never asked" deserve different sentences and only the second
+justifies showing a disclosure. Absent means blocked. An unreadable settings table
+also means blocked, so the gate fails closed by construction rather than by care.
+The default is deny-until-asked: on first run the engineer is shown a card naming
+exactly what would leave, and until they choose, questions are written locally
+only. This costs one un-upgraded session, not a broken first run, because
+`PrepService` persists the deterministic derived tranche *before* the gate is ever
+consulted. The alternative — default-on with a disclosure — makes the card describe
+something that has already happened, and there is no undo for bytes already at a
+third party.
+
+*Minimisation is structural, not a filter.* `SketchFacet.evidence` is the only field
+of a `RepoSketch` that any prompt renders, so the invariant has exactly one
+enforcement point, in `_build_facets`. An evidence line may contain workspace-relative
+names, counts, literal words written in `repo_sketch.py` itself, and Markdown headings
+from README/CLAUDE.md — and nothing read from a configuration or source file. This is
+not fastidiousness. The recognizers in this document match credential *shapes*: an API
+key, a credentialed URL, an absolute path, an email, an IP. They do not match
+`POSTGRES_PASSWORD: hunter2` in a `docker-compose.yml` `environment:` block, an
+`export AWS_SECRET_ACCESS_KEY=` in a `Makefile`, or an `--index-url` with an embedded
+token in `requirements.txt` — all of which the conventions facet used to quote
+verbatim. Names alone are enough for the feature to work, because grounding is
+checked against `sketch_tokens`, which is built from names.
+
+Where a config file genuinely carries signal, the emitted token comes from our own
+closed vocabulary: `RUN_CONFIG_MARKERS` maps a matched line to a fixed label, so the
+facet says `pyproject.toml declares pytest testpaths` rather than quoting
+`testpaths = ["tests"]`. The scan reads the file; the output provably does not.
+
+Two allowances are documented rather than accidental. `sensitive path:` lines survive
+in the risk facet — they are file *names*, and the offline derived rule that produces
+risk questions parses them directly; removing them would break the local lane this
+work exists to protect. `doc heading:` lines survive for the same reason, and because
+a Markdown heading is the file content least likely to be secret. Both are named
+explicitly in the consent card, so the engineer approves what actually leaves.

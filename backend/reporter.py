@@ -77,6 +77,11 @@ class SessionReportData(TypedDict):
     run_status: str | None
     budget_ceilings: dict[str, Any]
     provider_config: dict[str, Any]
+    questions_asked: list[dict[str, Any]]
+    knowledge: list[dict[str, Any]]
+    # Why the session produced no questions, when it produced none. Not in the
+    # database: it comes from WaitSessionState["error"] via finalize_session.
+    note: str
 
 
 @dataclass(frozen=True)
@@ -129,8 +134,13 @@ class ReportGenerator:
         *,
         run_id: str | None = None,
         session_id: str | None = None,
+        note: str = "",
     ) -> SessionReportData:
-        """Load snapshot, digest, and gateway rows for a run or session."""
+        """Load snapshot, digest, and gateway rows for a run or session.
+
+        ``note`` is caller-supplied context that has no database home -- today,
+        the reason a session offered no questions.
+        """
         if run_id is None and session_id is None:
             raise ReporterError("Provide run_id and/or session_id")
 
@@ -288,6 +298,46 @@ class ReportGenerator:
             else {}
         )
 
+        with self._db.connection() as conn:
+            asked_rows = conn.execute(
+                """
+                SELECT l.question_id, l.outcome, q.prompt, q.origin
+                FROM session_question_log l
+                LEFT JOIN mcq_questions q ON q.question_id = l.question_id
+                WHERE l.session_id = ?
+                ORDER BY l.position ASC
+                """,
+                (sid,),
+            ).fetchall()
+            knowledge_rows = conn.execute(
+                """
+                SELECT knowledge_tag, statement, confidence
+                FROM project_knowledge
+                WHERE project_id = ? AND status = 'active'
+                ORDER BY last_confirmed DESC, knowledge_tag ASC
+                LIMIT 20
+                """,
+                (project_id,),
+            ).fetchall()
+
+        questions_asked = [
+            {
+                "question_id": str(r["question_id"]),
+                "prompt": str(r["prompt"] or r["question_id"]),
+                "outcome": str(r["outcome"]),
+                "origin": str(r["origin"] or "unknown"),
+            }
+            for r in asked_rows
+        ]
+        knowledge = [
+            {
+                "tag": str(r["knowledge_tag"]),
+                "statement": str(r["statement"]),
+                "confidence": float(r["confidence"]),
+            }
+            for r in knowledge_rows
+        ]
+
         return {
             "session_id": sid,
             "project_id": project_id,
@@ -309,6 +359,9 @@ class ReportGenerator:
             ),
             "budget_ceilings": dict(budget),
             "provider_config": dict(providers),
+            "questions_asked": questions_asked,
+            "knowledge": knowledge,
+            "note": str(note or ""),
         }
 
     def generate(
@@ -316,9 +369,10 @@ class ReportGenerator:
         *,
         run_id: str | None = None,
         session_id: str | None = None,
+        note: str = "",
     ) -> ReportPaths:
         """Extract data and append one Markdown entry to the rolling report."""
-        data = self.extract(run_id=run_id, session_id=session_id)
+        data = self.extract(run_id=run_id, session_id=session_id, note=note)
         self.append_markdown(data)
         return ReportPaths(md_path=self._report_md)
 
@@ -327,12 +381,15 @@ class ReportGenerator:
         *,
         run_id: str | None = None,
         session_id: str | None = None,
+        note: str = "",
     ) -> None:
         """Fire-and-forget report generation on a daemon thread."""
 
         def _worker() -> None:
             try:
-                paths = self.generate(run_id=run_id, session_id=session_id)
+                paths = self.generate(
+                    run_id=run_id, session_id=session_id, note=note
+                )
                 logger.info("Session report appended md=%s", paths.md_path)
             except Exception:  # noqa: BLE001 — never raise into the graph
                 logger.exception(
@@ -357,9 +414,6 @@ class ReportGenerator:
         if not isinstance(provider_list, list):
             provider_list = [provider_list]
 
-        service = data["profile"].get("service", {})
-        quality = data["profile"].get("quality", {})
-
         budget_bits = (
             ", ".join(f"`{k}` = {v}" for k, v in sorted(budget.items()))
             or "_(none)_"
@@ -377,15 +431,46 @@ class ReportGenerator:
             f"- **Run status:** {data['run_status'] or '—'}",
             f"- **Digest tokens:** {data['token_estimate']}",
             "",
-            "### Constraints",
-            f"- **Budget ceilings:** {budget_bits}",
-            f"- **Provider fallback:** access_tier=`{access_tier}`; "
-            f"providers={provider_list}",
-            f"- **Service:** {service or '_(none)_'}",
-            f"- **Quality:** {quality or '_(none)_'}",
-            "",
-            "### Gateway attempts",
+            "### Questions asked",
         ]
+
+        if data.get("questions_asked"):
+            lines.append("| Question | Source | Outcome |")
+            lines.append("|---|---|---|")
+            for q in data["questions_asked"]:
+                lines.append(
+                    f"| {_md_cell(q['prompt'])} "
+                    f"| {_md_cell(q['origin'])} "
+                    f"| {_md_cell(q['outcome'])} |"
+                )
+        else:
+            lines.append("_No questions were offered in this session._")
+            note = str(data.get("note") or "").strip()
+            if note:
+                lines.append("")
+                lines.append(f"> {note}")
+
+        lines.extend(["", "### Codebase knowledge"])
+        if data.get("knowledge"):
+            for fact in data["knowledge"]:
+                lines.append(
+                    f"- `{fact['tag']}` — {fact['statement']} "
+                    f"_(confidence {fact['confidence']:.2f})_"
+                )
+        else:
+            lines.append("_Nothing learned about this codebase yet._")
+
+        lines.extend(
+            [
+                "",
+                "### Routing",
+                f"- **Budget ceilings:** {budget_bits}",
+                f"- **Provider fallback:** profile=`{providers.get('profile', '—')}`; "
+                f"access_tier=`{access_tier}`; providers={provider_list}",
+                "",
+                "### Gateway attempts",
+            ]
+        )
 
         if data["attempts"]:
             lines.append(

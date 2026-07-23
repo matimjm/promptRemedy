@@ -62,7 +62,8 @@ fill — yet nothing inside our process knows the wait has begun. The trigger ho
 sensor that closes that loop: a lightweight background listener that watches for the
 side effects a heavy Cursor task leaves on the machine and, on recognising one, opens a
 wait session and flips the orchestrator's `phase` from `IDLE` to `WAITING`. Everything
-downstream — the run monitor, the slider and MCQ panels, the profile snapshot — then
+downstream — the workspace analysis, the questions panel, the run monitor, the profile
+snapshot — then
 runs precisely as the other documents already describe. The hook adds one thing only:
 the *ignition* the pipeline was missing.
 

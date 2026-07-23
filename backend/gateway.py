@@ -1,13 +1,34 @@
 """Gateway service: network policy, budget gate, LiteLLM dispatch, attempt ledger.
 
 ``GatewayService`` is the sole component allowed to open network connections for
-optimizer-owned LLM calls. Wait-session questionnaire traffic stays offline.
+optimizer-owned LLM calls. Wait-session question *generation* dispatches through
+here too, on the zero-cost profile, under two invariants the gateway itself does
+not enforce and cannot see:
+
+* *Consent.* The workspace extract does not leave until the user has turned
+  workspace analysis on. Enforced before the request is built, in
+  ``PrepService._llm_blocked_reason`` (:mod:`backend.prep`), backed by the
+  ``workspace_analysis_egress`` row in ``app_settings``.
+* *Minimisation.* The extract carries workspace-relative names, counts and
+  document headings only -- never a line read from a configuration or source
+  file. Enforced in ``_build_facets`` (:mod:`backend.repo_sketch`), whose
+  ``SketchFacet.evidence`` is the only sketch field that reaches a prompt.
+
+The gate must stay in prep, not here: a consent check inside ``complete`` would
+also block the memory, embedding and reflection lanes and break the ``test-free``
+end-to-end path. The deterministic question lane in :mod:`backend.question_gen`
+still runs entirely offline, and is what the session falls back to under
+LOCKDOWN, without consent, or with no key configured.
 
 Concurrency contract: no lock is ever held across network I/O or sleeps. The
 instance lock guards only configuration snapshots (providers/profile) and the
 auth-block set; :class:`CooldownLedger` is internally synchronized. Multiple
-worker threads (dispatch, embed drain, reflection) may call into the gateway
-concurrently without serializing each other's network time.
+worker threads (dispatch, embed drain, reflection, prep) may call into the
+gateway concurrently without serializing each other's network time.
+
+Budget note: both ceilings gate *priced* deployments only. A zero-cost
+deployment is never removed by the budget gate, so free background lanes can
+never starve the foreground run.
 """
 
 from __future__ import annotations
@@ -25,6 +46,11 @@ from typing import Any, Literal, Sequence
 
 import keyring
 
+from .budget import (
+    DEFAULT_DAILY_TOKEN_BUDGET_K,
+    DEFAULT_MONTHLY_CEILING_USD,
+    read_stored_limits,
+)
 from .database import DatabaseManager
 from .models import ScrubbedArtifact
 from .privacy import (
@@ -350,7 +376,15 @@ class GatewayService:
         project_id: str,
         candidates: Sequence[DeploymentSpec],
     ) -> list[DeploymentSpec]:
-        """Filter deployments by monthly cost ceiling and daily token budget."""
+        """Filter deployments by monthly cost ceiling and daily token budget.
+
+        Both limits are cost controls, so both are evaluated per deployment and
+        apply only to priced ones. A zero-cost deployment cannot breach a spend
+        ceiling, so it stays eligible whatever the day's counters say --
+        otherwise free background traffic (prep's question generation, the
+        reflection lanes) would hard-block the user's own foreground run on zero
+        actual spend.
+        """
         if not candidates:
             self._record_budget_block(run_id)
             raise BudgetBlockedError(run_id, "No candidate deployments")
@@ -359,15 +393,15 @@ class GatewayService:
         month_spend, day_tokens = self._usage_totals(project_id)
 
         daily_token_cap = int(daily_token_budget_k * 1000)
-        if day_tokens >= daily_token_cap > 0:
+        day_tokens_exhausted = day_tokens >= daily_token_cap > 0
+        if day_tokens_exhausted:
             logger.warning(
-                "budget_gate day tokens exhausted project_id=%s used=%d cap=%d",
+                "budget_gate priced day tokens exhausted project_id=%s "
+                "used=%d cap=%d; priced deployments dropped",
                 project_id,
                 day_tokens,
                 daily_token_cap,
             )
-            self._record_budget_block(run_id)
-            raise BudgetBlockedError(run_id, "Daily token budget exhausted")
 
         remaining_usd = max(0.0, float(ceiling_usd) - float(month_spend))
         eligible: list[DeploymentSpec] = []
@@ -375,19 +409,27 @@ class GatewayService:
             if dep.is_zero_cost:
                 eligible.append(dep)
                 continue
-            # Priced deployments only when ceiling leaves headroom.
-            if remaining_usd > 0.0:
+            # Priced deployments only when BOTH cost controls leave headroom.
+            if remaining_usd > 0.0 and not day_tokens_exhausted:
                 eligible.append(dep)
 
         if not eligible:
             logger.warning(
-                "budget_gate no eligible deployments run_id=%s ceiling=%.4f spend=%.4f",
+                "budget_gate no eligible deployments run_id=%s ceiling=%.4f "
+                "spend=%.4f day_tokens=%d cap=%d",
                 run_id,
                 ceiling_usd,
                 month_spend,
+                day_tokens,
+                daily_token_cap,
             )
             self._record_budget_block(run_id)
-            raise BudgetBlockedError(run_id)
+            raise BudgetBlockedError(
+                run_id,
+                "Daily token budget exhausted"
+                if day_tokens_exhausted
+                else "Monthly cost ceiling reached",
+            )
 
         return eligible
 
@@ -895,9 +937,33 @@ class GatewayService:
         logger.info("API key validated for provider=%s", name)
 
     def _load_budget_limits(self, project_id: str) -> tuple[float, float]:
-        """Return (monthly_cost_ceiling USD, daily_token_budget in k tokens)."""
-        ceiling = 0.0
-        daily_k = 250.0
+        """Return (monthly_cost_ceiling USD, daily_token_budget in k tokens).
+
+        ``app_settings`` is authoritative: it is the only surface the user can
+        actually write (Settings tab -> ``UiBridge.setBudgetLimits``). The newest
+        profile snapshot is the per-project fallback for databases written before
+        that setting existed, so an upgraded install keeps the ceiling it had.
+        """
+        stored_ceiling: float | None = None
+        stored_daily_k: float | None = None
+        try:
+            with self._db.connection() as conn:
+                stored_ceiling, stored_daily_k = read_stored_limits(conn)
+        except sqlite3.Error:
+            logger.exception("Failed reading budget settings from app_settings")
+        if stored_ceiling is not None and stored_daily_k is not None:
+            return stored_ceiling, stored_daily_k
+
+        snap_ceiling, snap_daily_k = self._budget_from_snapshot(project_id)
+        return (
+            snap_ceiling if stored_ceiling is None else stored_ceiling,
+            snap_daily_k if stored_daily_k is None else stored_daily_k,
+        )
+
+    def _budget_from_snapshot(self, project_id: str) -> tuple[float, float]:
+        """Budget leaves from the newest profile snapshot, else the defaults."""
+        ceiling = DEFAULT_MONTHLY_CEILING_USD
+        daily_k = DEFAULT_DAILY_TOKEN_BUDGET_K
         try:
             with self._db.connection() as conn:
                 row = conn.execute(
@@ -934,7 +1000,13 @@ class GatewayService:
         return ceiling, daily_k
 
     def _usage_totals(self, project_id: str) -> tuple[float, int]:
-        """Month cost_usd sum and day token sum for the project."""
+        """Month cost_usd sum and PRICED day-token sum for the project.
+
+        Only attempts that actually cost money (``cost_usd > 0``) count toward
+        the day's tokens. The daily cap is a cost control, and free-tier traffic
+        costs nothing, so counting it would let background question generation
+        spend a budget it never touches.
+        """
         now = datetime.now(timezone.utc)
         month_prefix = now.strftime("%Y-%m")
         day_prefix = now.strftime("%Y-%m-%d")
@@ -959,6 +1031,7 @@ class GatewayService:
                     JOIN llm_runs lr ON lr.run_id = ga.run_id
                     WHERE lr.project_id = ?
                       AND ga.attempted_at >= ?
+                      AND ga.cost_usd > 0
                     """,
                     (project_id, day_prefix),
                 ).fetchone()

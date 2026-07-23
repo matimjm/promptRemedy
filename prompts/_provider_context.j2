@@ -1,8 +1,7 @@
-{#- _provider_context.j2 — MCQ profile tags -#}
-<provider_context>
-{% for category, values in ctx.tags.items() | sort %}
-{% for tag in values %}
-  <tag category="{{ category | xml_escape }}">{{ tag | xml_escape }}</tag>
-{% endfor %}
+{#- _provider_context.j2 — live routing facts from the active providers.toml profile -#}
+<provider_context access_tier="{{ ctx.providers.access_tier | xml_escape }}"
+                 routing_profile="{{ ctx.providers.profile | xml_escape }}">
+{% for name in ctx.providers.providers %}
+  <provider>{{ name | xml_escape }}</provider>
 {% endfor %}
 </provider_context>

@@ -1,6 +1,7 @@
 {#- _response_contract.j2 — output expectations -#}
 <response_contract>
-  <rule>Cite only constraints present in this system prompt; do not invent ceilings or providers.</rule>
-  <rule>Prefer free-tier / zero-cost options when access_tier is free_only or monthly_cost_ceiling is 0.</rule>
-  <rule>If a required constraint category is missing, say so explicitly rather than guessing.</rule>
+  <rule>Treat every codebase_knowledge fact as authoritative for this repository, even where it contradicts a general convention.</rule>
+  <rule>Cite only facts present in this system prompt; do not invent conventions, owners, or ceilings.</rule>
+  <rule>When provider_context is present, honour its access_tier: with free_only, prefer zero-cost options and never propose a provider it does not list.</rule>
+  <rule>If a fact you need is missing, say so explicitly rather than guessing.</rule>
 </response_contract>

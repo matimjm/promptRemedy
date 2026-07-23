@@ -1,15 +1,17 @@
--- Wait-Time Optimizer -- local SQLite schema (user_version = 7)
+-- Wait-Time Optimizer -- local SQLite schema (user_version = 9)
 --
 -- Contract:
 --   * Single file: optimizer.db
 --   * Opened with PRAGMA journal_mode = WAL and PRAGMA foreign_keys = ON
 --   * All identity PKs are UUIDv7 TEXT strings (time-ordered, offline-safe)
 --   * All timestamps are ISO-8601 UTC (datetime('now') defaults are acceptable)
---   * Schema migrations are tracked via PRAGMA user_version (this file = 7)
+--   * Schema migrations are tracked via PRAGMA user_version (this file = 9)
 --
 -- Design principles:
---   * Catalogs are rows, not code (slider_definitions, mcq_questions, mcq_options)
+--   * Questions are derived per workspace, not authored: mcq_questions rows are
+--     generated from repo_sketches each session (origin 'generated'/'derived')
 --   * Responses are append-only events (never overwrite an answer)
+--   * project_knowledge holds durable codebase facts learned from answers
 --   * profile_snapshots holds derived, versioned aggregations only
 --   * vault_mappings stores AES-256-GCM ciphertext only (never privacy firewall)
 
@@ -56,34 +58,30 @@ CREATE TABLE wait_sessions (
   ended_at      TEXT
 );
 
--- Question catalogs (data, not code) -----------------------------------------
-
-CREATE TABLE slider_definitions (
-  slider_key    TEXT PRIMARY KEY,
-  label         TEXT NOT NULL,
-  min_value     REAL NOT NULL,
-  max_value     REAL NOT NULL,
-  step          REAL NOT NULL,
-  unit          TEXT,
-  default_value REAL NOT NULL,
-  category      TEXT NOT NULL
-                CHECK (category IN ('budget', 'service', 'quality')),
-  active        INTEGER NOT NULL DEFAULT 1
-                CHECK (active IN (0, 1)),
-  CHECK (min_value < max_value),
-  CHECK (step > 0)
-);
+-- Question catalog (derived per workspace) -----------------------------------
 
 CREATE TABLE mcq_questions (
   question_id   TEXT PRIMARY KEY,
   prompt        TEXT NOT NULL,
-  category      TEXT NOT NULL,
+  category      TEXT NOT NULL,       -- knowledge_tag for derived/generated rows
   multi_select  INTEGER NOT NULL DEFAULT 0
                 CHECK (multi_select IN (0, 1)),
   weight        REAL NOT NULL DEFAULT 1.0,
   active        INTEGER NOT NULL DEFAULT 1
-                CHECK (active IN (0, 1))
+                CHECK (active IN (0, 1)),
+  -- NULL project_id marks a legacy preference seed: retired, never queued.
+  project_id    TEXT REFERENCES projects(project_id),
+  session_id    TEXT,
+  origin        TEXT NOT NULL DEFAULT 'seed'
+                CHECK (origin IN ('seed', 'derived', 'generated')),
+  knowledge_tag TEXT,
+  why_this_matters TEXT,
+  sketch_fingerprint TEXT,
+  created_at    TEXT NOT NULL DEFAULT '1970-01-01T00:00:00Z'
 );
+
+CREATE INDEX idx_mcq_questions_project
+  ON mcq_questions(project_id, active, origin);
 
 CREATE TABLE mcq_options (
   option_id     TEXT PRIMARY KEY,
@@ -96,16 +94,6 @@ CREATE TABLE mcq_options (
 
 -- Append-only response log ---------------------------------------------------
 
-CREATE TABLE slider_responses (
-  response_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-  session_id    TEXT NOT NULL
-                REFERENCES wait_sessions(session_id) ON DELETE CASCADE,
-  slider_key    TEXT NOT NULL
-                REFERENCES slider_definitions(slider_key) ON DELETE RESTRICT,
-  value         REAL NOT NULL,
-  answered_at   TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
 CREATE TABLE mcq_responses (
   response_id   INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id    TEXT NOT NULL
@@ -115,6 +103,74 @@ CREATE TABLE mcq_responses (
   option_id     TEXT NOT NULL
                 REFERENCES mcq_options(option_id) ON DELETE RESTRICT,
   answered_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Codebase analysis + durable project knowledge ------------------------------
+
+CREATE TABLE repo_sketches (
+  fingerprint TEXT PRIMARY KEY,       -- sha256 over (relpath, size) manifest
+  project_id  TEXT NOT NULL
+              REFERENCES projects(project_id) ON DELETE CASCADE,
+  sketch_json TEXT NOT NULL,
+  file_count  INTEGER NOT NULL,
+  truncated   INTEGER NOT NULL DEFAULT 0
+              CHECK (truncated IN (0, 1)),
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX idx_repo_sketches_project
+  ON repo_sketches(project_id, created_at DESC);
+
+-- Durable answers about the codebase. Deliberately NOT project_traits: they do
+-- not compete with provider traits for the memory budget and are keyed per
+-- answered option (multi-select writes N rows). status: 'active' is injected
+-- into prompts; 'superseded' was contradicted by a later answer; 'stale' aged
+-- out of the injection set and is immediately askable again; 'unknown' is an
+-- explicit "Not sure / varies" -- never injected, but it does hold the question
+-- back for the re-confirmation window.
+CREATE TABLE project_knowledge (
+  knowledge_id      TEXT PRIMARY KEY,
+  project_id        TEXT NOT NULL
+                    REFERENCES projects(project_id) ON DELETE CASCADE,
+  question_id       TEXT NOT NULL,
+  knowledge_tag     TEXT NOT NULL,
+  question_text     TEXT NOT NULL,
+  answer_label      TEXT NOT NULL,
+  answer_tag        TEXT NOT NULL,
+  statement         TEXT NOT NULL,
+  value_json        TEXT NOT NULL,
+  confidence        REAL NOT NULL DEFAULT 0.55
+                    CHECK (confidence >= 0.0 AND confidence <= 1.0),
+  evidence_count    INTEGER NOT NULL DEFAULT 1,
+  first_seen        TEXT NOT NULL,
+  last_confirmed    TEXT NOT NULL,
+  status            TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'superseded', 'stale',
+                                      'unknown')),
+  superseded_by     TEXT REFERENCES project_knowledge(knowledge_id),
+  source_session_id TEXT
+);
+
+-- 'unknown' is inside the uniqueness scope: without it a declined answer could
+-- accumulate duplicate rows and the re-confirm lookup would pick arbitrarily.
+CREATE UNIQUE INDEX idx_knowledge_one_active
+  ON project_knowledge(project_id, question_id, answer_tag)
+  WHERE status IN ('active', 'unknown');
+
+CREATE INDEX idx_knowledge_project_tag
+  ON project_knowledge(project_id, knowledge_tag, status);
+
+-- What was actually offered this session: makes the streaming queue refill
+-- safe (a question can never be offered twice) and feeds the report.
+CREATE TABLE session_question_log (
+  session_id  TEXT NOT NULL
+              REFERENCES wait_sessions(session_id) ON DELETE CASCADE,
+  question_id TEXT NOT NULL,
+  position    INTEGER NOT NULL,
+  offered_at  TEXT NOT NULL,
+  outcome     TEXT NOT NULL DEFAULT 'offered'
+              CHECK (outcome IN ('offered', 'answered', 'skipped', 'timeout')),
+  PRIMARY KEY (session_id, question_id)
 );
 
 -- Derived, versioned profile -------------------------------------------------
@@ -219,8 +275,8 @@ CREATE UNIQUE INDEX idx_traits_one_active_per_key
 
 -- Performance indexes --------------------------------------------------------
 
-CREATE INDEX idx_slider_responses_session ON slider_responses(session_id);
 CREATE INDEX idx_mcq_responses_session    ON mcq_responses(session_id);
+CREATE INDEX idx_mcq_options_question     ON mcq_options(question_id);
 CREATE INDEX idx_gateway_attempts_run     ON gateway_attempts(run_id);
 CREATE INDEX idx_vault_run                ON vault_mappings(run_id);
 

@@ -1,9 +1,11 @@
 """LangGraph wait-session orchestrator for the Wait-Time Optimizer.
 
 Builds ``wait_session_graph`` with SqliteSaver checkpoints in the same
-``optimizer.db`` file as application tables. Nodes poll the LLM run, drive the
-ask-capture loop through an :class:`AnswerPort`, aggregate profile snapshots,
-and finalize via :class:`MemoryManager`.
+``optimizer.db`` file as application tables. The graph opens by filling its
+question queue from the workspace analysis produced by
+:class:`~backend.prep.PrepService`, then polls the LLM run, drives the
+ask-capture loop through an :class:`AnswerPort`, aggregates profile snapshots,
+and finalizes via :class:`MemoryManager`.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from queue import Empty, Queue
@@ -21,10 +24,17 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from .budget import budget_bucket
 from .database import DatabaseManager
 from .memory import MemoryManager
 from .models import LlmRunStatus, SessionPhase, WaitSessionState
+from .providers import DEFAULT_PROFILE
 from .reporter import ReportGenerator
+from .session_store import (
+    build_question_queue,
+    log_question_offered,
+    set_question_outcome,
+)
 
 __all__ = [
     "AnswerPort",
@@ -44,6 +54,23 @@ TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
 )
 
 _ANSWER_TIMEOUT_S = 300.0
+
+# How long the conditional edge holds an empty queue open while prep is still
+# writing. Prep's own budget is prep.PREP_TOTAL_DEADLINE_S (75s) and it only
+# blocks for prep.FIRST_TRANCHE_TIMEOUT_S (8s) at prepare_questions, so without
+# this a small workspace ended its session while the model lane was still
+# mid-flight. Bounded so a wedged prep thread cannot hold the graph forever.
+QUEUE_WAIT_TIMEOUT_S = 30.0
+QUEUE_WAIT_POLL_S = 0.25
+
+# Zero-cost posture used when no routing callable is wired (bare test context,
+# or a snapshot folded before providers.toml was loaded). Never widen this: it
+# is the guaranteed test-free default.
+_ZERO_COST_PROVIDERS: dict[str, Any] = {
+    "profile": DEFAULT_PROFILE,
+    "access_tier": "free_only",
+    "providers": [],
+}
 
 
 class OrchestratorError(Exception):
@@ -125,6 +152,11 @@ class OrchestratorContext:
     answers: AnswerPort
     answer_timeout_s: float = _ANSWER_TIMEOUT_S
     reporter: ReportGenerator | None = None
+    prep: Any = None  # PrepService; optional so tests can build a bare context
+    # Live routing facts for the snapshot's providers bucket, supplied by
+    # SessionController. None keeps the zero-cost default so a bare test
+    # context can never invent a paid tier.
+    routing: Callable[[], dict[str, Any]] | None = None
     # Transient capture stash (not part of WaitSessionState / checkpoints).
     _raw_answers: dict[str, dict[str, Any]] = field(default_factory=dict)
     _folded_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -138,10 +170,88 @@ def _utc_now() -> str:
 
 
 def should_continue(state: WaitSessionState) -> Literal["ask", "aggregate"]:
-    """Conditional edge after ``poll_llm_run``."""
+    """Conditional edge after ``poll_llm_run`` (prep-unaware form).
+
+    Kept as the public, side-effect-free statement of the rule for graphs built
+    without a :class:`~backend.prep.PrepService`. ``build_wait_session_graph``
+    installs :func:`_make_should_continue` instead, which additionally waits a
+    live prep thread out before it gives up on an empty queue.
+    """
     if state["llm_run_status"] in TERMINAL_RUN_STATUSES or not state["question_queue"]:
         return "aggregate"
     return "ask"
+
+
+def _queue_probe(ctx: OrchestratorContext, state: WaitSessionState) -> bool | None:
+    """Does the database still hold an unasked question for this session?
+
+    ``None`` means the database could not be read at all (a pool closed under
+    us at shutdown), which the caller must treat as "stop", never as "poll
+    again". Uses the default limit so the MAX_SESSION_QUESTIONS cap is honoured
+    -- passing ``limit=1`` would return [] as soon as one question was asked.
+    """
+    try:
+        with ctx.db.connection() as conn:
+            return bool(
+                build_question_queue(
+                    conn,
+                    project_id=state["project_id"],
+                    session_id=state["session_id"],
+                )
+            )
+    except Exception:  # noqa: BLE001 -- a routing decision must never raise
+        logger.exception("Queue probe failed session_id=%s", state["session_id"])
+        return None
+
+
+def _make_should_continue(
+    ctx: OrchestratorContext,
+) -> Callable[[WaitSessionState], Literal["ask", "aggregate"]]:
+    """Build the prep-aware conditional edge installed after ``poll_llm_run``.
+
+    Plain :func:`should_continue` ends the session the instant the queue
+    empties. On a small workspace that happens seconds in, while the model lane
+    still holds most of its budget, so questions that were about to land were
+    thrown away. This variant re-reads the queue while prep runs.
+
+    It returns ``"ask"`` only when the database actually yields a question:
+    ``_node_select_next_question`` raises on an empty queue, so a hopeful
+    ``"ask"`` would fail the whole session.
+    """
+
+    # Named ``should_continue`` on purpose: LangGraph derives the checkpointed
+    # branch identifier from this callable's __name__, so renaming it would
+    # strand checkpoints written by an earlier build.
+    def should_continue(state: WaitSessionState) -> Literal["ask", "aggregate"]:
+        if state["llm_run_status"] in TERMINAL_RUN_STATUSES:
+            return "aggregate"
+        if state["question_queue"]:
+            return "ask"
+        if ctx.prep is None:
+            return "aggregate"
+
+        session_id = state["session_id"]
+        deadline = time.monotonic() + QUEUE_WAIT_TIMEOUT_S
+        while True:
+            # Read the flag before the probe: a prep thread that finishes
+            # between the two must still have its last batch picked up.
+            finished = ctx.prep.is_finished(session_id)
+            found = _queue_probe(ctx, state)
+            if found:
+                logger.info("Prep landed a late question session_id=%s", session_id)
+                return "ask"
+            if found is None or finished:
+                return "aggregate"
+            if time.monotonic() >= deadline:
+                logger.info(
+                    "Stopped waiting for prep after %.0fs session_id=%s",
+                    QUEUE_WAIT_TIMEOUT_S,
+                    session_id,
+                )
+                return "aggregate"
+            time.sleep(QUEUE_WAIT_POLL_S)
+
+    return should_continue
 
 
 def create_checkpointer(db_path: str | Any) -> tuple[SqliteSaver, sqlite3.Connection]:
@@ -159,6 +269,83 @@ def create_checkpointer(db_path: str | Any) -> tuple[SqliteSaver, sqlite3.Connec
 # ---------------------------------------------------------------------------
 # Node implementations
 # ---------------------------------------------------------------------------
+
+
+_NO_QUESTION_REASONS: dict[str, str] = {
+    "sketch_failed": "this workspace could not be read",
+    "empty_workspace": "there are no files here to analyse",
+    "no_api_key": "no API key is configured and local analysis found nothing to ask",
+    "no_gateway": "local analysis found nothing to ask about this workspace",
+    "lockdown": "the network policy is LOCKDOWN and local analysis found nothing to ask",
+    "cancelled": "workspace analysis was cancelled",
+    "cached": "every question for this workspace has already been answered",
+    "prep_error": "workspace analysis failed",
+    "deadline": "workspace analysis ran out of time",
+    "model_unusable": "the model produced nothing usable about this workspace",
+    "consent_unset": (
+        "workspace analysis is not turned on yet (Settings ▸ Workspace analysis)"
+    ),
+    "consent_off": "workspace sharing is off, and local analysis found nothing to ask",
+}
+
+
+def _no_questions_message(handle: Any) -> str:
+    """Explain an empty queue in one line, for the UI and the session report."""
+    reason = str(getattr(handle, "degraded_reason", "") or "")
+    detail = _NO_QUESTION_REASONS.get(reason)
+    if detail is None:
+        detail = (
+            str(getattr(handle, "status", "") or "")
+            or "workspace analysis produced no questions"
+        )
+    return f"No questions this session — {detail}."
+
+
+def _node_prepare_questions(
+    ctx: OrchestratorContext, state: WaitSessionState
+) -> dict[str, Any]:
+    """Fill the queue from this workspace's analysis before any asking starts.
+
+    Idempotent by design: a pre-filled queue (tests, or a resumed checkpoint)
+    passes straight through, so resume never re-runs prep.
+    """
+    if state["question_queue"]:
+        return {}
+
+    handle: Any = None
+    if ctx.prep is not None:
+        handle = ctx.prep.await_first_tranche(state["session_id"])
+
+    try:
+        with ctx.db.connection() as conn:
+            queue = build_question_queue(
+                conn,
+                project_id=state["project_id"],
+                session_id=state["session_id"],
+            )
+    except sqlite3.Error as exc:
+        raise OrchestratorError(f"prepare_questions failed: {exc}") from exc
+
+    logger.info(
+        "prepare_questions session_id=%s queued=%d",
+        state["session_id"],
+        len(queue),
+    )
+    if queue:
+        return {"question_queue": queue, "phase": "WAITING", "error": None}
+
+    # An empty queue stays legal -- prep degrades, it never fails -- but it must
+    # not be silent. Without this the session runs to DONE, writes a profile
+    # snapshot, and files a report saying "No questions were offered" with
+    # nothing anywhere saying why. should_continue may still rescue it, in
+    # which case select_next_question clears this again.
+    message = _no_questions_message(handle)
+    logger.warning(
+        "prepare_questions produced nothing session_id=%s: %s",
+        state["session_id"],
+        message,
+    )
+    return {"question_queue": [], "phase": state["phase"], "error": message}
 
 
 def _node_poll_llm_run(
@@ -189,9 +376,41 @@ def _node_select_next_question(
     ctx: OrchestratorContext, state: WaitSessionState
 ) -> dict[str, Any]:
     queue = list(state["question_queue"])
+    session_id = state["session_id"]
+
+    # Prep keeps writing better questions while the user answers; pull them in
+    # so a model-written question can displace a not-yet-asked derived one.
+    # Unconditional on purpose. Gating this on "prep is still running" dropped
+    # every question the model lane wrote *before* the first answer came back,
+    # and after prep.forget() the handle is gone, so is_finished() returned
+    # True for reasons that have nothing to do with the queue.
+    if ctx.prep is not None:
+        try:
+            with ctx.db.connection() as conn:
+                refreshed = build_question_queue(
+                    conn, project_id=state["project_id"], session_id=session_id
+                )
+            if refreshed:
+                queue = refreshed
+        except sqlite3.Error:
+            logger.exception("Queue refill failed session_id=%s", session_id)
+
     if not queue:
         raise OrchestratorError("select_next_question called with empty queue")
     item_id = queue.pop(0)
+
+    try:
+        with ctx.db.connection() as conn:
+            position = conn.execute(
+                "SELECT COUNT(*) AS n FROM session_question_log WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            log_question_offered(
+                conn, session_id, item_id, int(position["n"] if position else 0)
+            )
+    except sqlite3.Error:
+        logger.exception("Failed logging offered question=%s", item_id)
+
     if isinstance(ctx.answers, QueueAnswerPort):
         ctx.answers.set_pending_item(state["session_id"], item_id)
     else:
@@ -203,38 +422,18 @@ def _node_select_next_question(
         item_id,
         len(queue),
     )
-    return {"question_queue": queue, "phase": "ASKING"}
+    # Clears any "no questions" message prepare_questions left behind: prep
+    # landed one after all.
+    return {"question_queue": queue, "phase": "ASKING", "error": None}
 
 
 def _load_question_payload(
     ctx: OrchestratorContext, item_id: str
 ) -> dict[str, Any]:
     with ctx.db.connection() as conn:
-        slider = conn.execute(
-            """
-            SELECT slider_key, label, min_value, max_value, step, unit,
-                   default_value, category
-            FROM slider_definitions
-            WHERE slider_key = ? AND active = 1
-            """,
-            (item_id,),
-        ).fetchone()
-        if slider is not None:
-            return {
-                "kind": "slider",
-                "item_id": item_id,
-                "slider_key": slider["slider_key"],
-                "label": slider["label"],
-                "min_value": slider["min_value"],
-                "max_value": slider["max_value"],
-                "step": slider["step"],
-                "unit": slider["unit"],
-                "default_value": slider["default_value"],
-                "category": slider["category"],
-            }
         question = conn.execute(
             """
-            SELECT question_id, prompt, category, multi_select
+            SELECT question_id, prompt, category, multi_select, why_this_matters
             FROM mcq_questions
             WHERE question_id = ? AND active = 1
             """,
@@ -258,6 +457,7 @@ def _load_question_payload(
             "prompt": question["prompt"],
             "category": question["category"],
             "multi_select": bool(question["multi_select"]),
+            "why_this_matters": question["why_this_matters"] or "",
             "options": [
                 {
                     "option_id": o["option_id"],
@@ -295,34 +495,6 @@ def _node_present_question(
     return {"phase": "ASKING"}
 
 
-def _validate_slider(
-    conn: sqlite3.Connection, slider_key: str, value: float
-) -> None:
-    row = conn.execute(
-        """
-        SELECT min_value, max_value, step FROM slider_definitions
-        WHERE slider_key = ? AND active = 1
-        """,
-        (slider_key,),
-    ).fetchone()
-    if row is None:
-        raise OrchestratorError(f"Unknown slider_key={slider_key}")
-    if value < float(row["min_value"]) or value > float(row["max_value"]):
-        raise OrchestratorError(
-            f"Slider {slider_key} value {value} out of range "
-            f"[{row['min_value']}, {row['max_value']}]"
-        )
-    step = float(row["step"])
-    if step > 0:
-        # Allow floating error around step grid from min.
-        offset = value - float(row["min_value"])
-        steps = round(offset / step)
-        if abs(offset - steps * step) > 1e-6:
-            raise OrchestratorError(
-                f"Slider {slider_key} value {value} not aligned to step {step}"
-            )
-
-
 def _node_capture_response(
     ctx: OrchestratorContext, state: WaitSessionState
 ) -> dict[str, Any]:
@@ -347,26 +519,7 @@ def _node_capture_response(
                     session_id,
                     item_id,
                 )
-            elif kind == "slider" or "value" in answer:
-                slider_key = str(answer.get("slider_key", item_id))
-                value = float(answer["value"])
-                _validate_slider(conn, slider_key, value)
-                conn.execute(
-                    """
-                    INSERT INTO slider_responses (
-                        session_id, slider_key, value, answered_at
-                    ) VALUES (?, ?, ?, ?)
-                    """,
-                    (session_id, slider_key, value, answered_at),
-                )
-                deltas.append(
-                    {
-                        "kind": "slider",
-                        "slider_key": slider_key,
-                        "value": value,
-                        "answered_at": answered_at,
-                    }
-                )
+                set_question_outcome(conn, session_id, item_id, "skipped")
             else:
                 question_id = str(answer.get("question_id", item_id))
                 # Multi-select confirms arrive as one answer carrying
@@ -411,6 +564,7 @@ def _node_capture_response(
                             "answered_at": answered_at,
                         }
                     )
+                set_question_outcome(conn, session_id, item_id, "answered")
     except OrchestratorError:
         raise
     except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
@@ -426,28 +580,36 @@ def _node_capture_response(
     return {"answers_delta": deltas, "phase": "CAPTURING"}
 
 
-def _empty_profile(conn: sqlite3.Connection) -> dict[str, Any]:
-    sliders = conn.execute(
-        """
-        SELECT slider_key, default_value, category FROM slider_definitions
-        WHERE active = 1
-        """
-    ).fetchall()
-    budget: dict[str, Any] = {}
-    service: dict[str, Any] = {}
-    quality: dict[str, Any] = {}
-    for row in sliders:
-        bucket = {
-            "budget": budget,
-            "service": service,
-            "quality": quality,
-        }.get(row["category"], budget)
-        bucket[row["slider_key"]] = row["default_value"]
+def _routing_bucket(ctx: OrchestratorContext) -> dict[str, Any]:
+    """Providers bucket for the snapshot, from the active routing profile."""
+    if ctx.routing is None:
+        return dict(_ZERO_COST_PROVIDERS)
+    try:
+        bucket = ctx.routing()
+    except Exception:  # noqa: BLE001 -- routing must never fail a session
+        logger.exception("routing callable failed; using the zero-cost default")
+        return dict(_ZERO_COST_PROVIDERS)
+    if not isinstance(bucket, dict) or not bucket.get("access_tier"):
+        return dict(_ZERO_COST_PROVIDERS)
     return {
-        "providers": {"access_tier": "free_only", "providers": []},
-        "budget": budget,
-        "service": service,
-        "quality": quality,
+        "profile": str(bucket.get("profile") or DEFAULT_PROFILE),
+        "access_tier": str(bucket["access_tier"]),
+        "providers": [str(p) for p in (bucket.get("providers") or [])],
+    }
+
+
+def _empty_profile(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Fresh profile shell: the providers and budget buckets both start seeded.
+
+    The budget bucket is mirrored from ``app_settings`` -- the only writer of
+    the ceilings since the sliders were retired. ``GatewayService`` prefers the
+    same setting and treats this copy as a fallback, so the two can never
+    disagree about what the user actually authorised.
+    """
+    return {
+        "providers": dict(_ZERO_COST_PROVIDERS),
+        "budget": budget_bucket(conn),
+        "codebase": {},
         "provenance": {"session_ids": [], "response_counts": {}},
     }
 
@@ -474,26 +636,41 @@ def _node_aggregate_profile(
                 profile = json.loads(snap["profile_json"])
                 prior_version = int(snap["version"])
 
+            # The routing profile -- not a retired preference MCQ -- owns this
+            # bucket, and it is re-stamped on every snapshot so a Settings-tab
+            # profile switch shows up in the very next prompt and report.
+            profile["providers"] = _routing_bucket(ctx)
+
+            # One writer, one source: refresh the bucket on every fold so a
+            # ceiling raised on the Settings tab reaches the next snapshot (and
+            # the session report) instead of freezing at whatever the first
+            # snapshot happened to capture.
+            profile["budget"] = budget_bucket(conn)
+
             for delta in state["answers_delta"]:
-                if delta.get("kind") == "slider":
-                    key = str(delta["slider_key"])
-                    value = float(delta["value"])
-                    cat_row = conn.execute(
-                        "SELECT category FROM slider_definitions WHERE slider_key = ?",
-                        (key,),
-                    ).fetchone()
-                    cat = cat_row["category"] if cat_row else "budget"
-                    profile.setdefault(cat, {})[key] = value
-                elif delta.get("kind") == "mcq":
-                    tag = str(delta["profile_tag"])
-                    providers = profile.setdefault("providers", {})
-                    if tag in {"free_only", "byok", "mixed"}:
-                        providers["access_tier"] = tag
-                    else:
-                        plist = list(providers.get("providers") or [])
-                        if tag not in plist:
-                            plist.append(tag)
-                        providers["providers"] = plist
+                if delta.get("kind") != "mcq":
+                    # Legacy slider deltas can still arrive from a checkpoint
+                    # written before sliders were removed; ignore rather than
+                    # KeyError on a replay.
+                    continue
+                tag = str(delta["profile_tag"])
+                if ":" in tag:
+                    # Codebase knowledge, namespaced knowledge_tag:answer_tag.
+                    # It must never reach the provider fold -- that is exactly
+                    # how "classified" and "sustained" ended up listed as LLM
+                    # providers under the old catalog.
+                    namespace, value = tag.split(":", 1)
+                    bucket = profile.setdefault("codebase", {})
+                    answers = list(bucket.get(namespace) or [])
+                    if value not in answers:
+                        answers.append(value)
+                    bucket[namespace] = answers
+                    continue
+                # A non-namespaced tag can only come from a checkpoint written
+                # before the preference questionnaire was retired. Routing is
+                # owned by providers.toml now, so a replayed legacy tag must
+                # not edit the bucket.
+                logger.debug("Ignoring legacy non-namespaced profile_tag=%s", tag)
 
             prov = profile.setdefault("provenance", {})
             sids = list(prov.get("session_ids") or [])
@@ -577,9 +754,16 @@ def _node_finalize_session(
 
     # Fire-and-forget architectural report (daemon thread; never blocks DONE).
     if ctx.reporter is not None:
-        ctx.reporter.schedule(session_id=session_id, run_id=state["run_id"])
+        ctx.reporter.schedule(
+            session_id=session_id,
+            run_id=state["run_id"],
+            note=str(state.get("error") or ""),
+        )
 
-    return {"phase": "DONE", "error": None}
+    # ``error`` is deliberately NOT cleared here. It used to be, which wiped the
+    # "no questions" reason out of the last streamed chunk before _run_graph
+    # could read it.
+    return {"phase": "DONE"}
 
 
 def build_wait_session_graph(
@@ -597,6 +781,7 @@ def build_wait_session_graph(
         return _node
 
     builder: StateGraph = StateGraph(WaitSessionState)
+    builder.add_node("prepare_questions", bind(_node_prepare_questions))
     builder.add_node("poll_llm_run", bind(_node_poll_llm_run))
     builder.add_node("select_next_question", bind(_node_select_next_question))
     builder.add_node("present_question", bind(_node_present_question))
@@ -605,10 +790,11 @@ def build_wait_session_graph(
     builder.add_node("persist_snapshot", bind(_node_persist_snapshot))
     builder.add_node("finalize_session", bind(_node_finalize_session))
 
-    builder.add_edge(START, "poll_llm_run")
+    builder.add_edge(START, "prepare_questions")
+    builder.add_edge("prepare_questions", "poll_llm_run")
     builder.add_conditional_edges(
         "poll_llm_run",
-        should_continue,
+        _make_should_continue(ctx),
         {"ask": "select_next_question", "aggregate": "aggregate_profile"},
     )
     builder.add_edge("select_next_question", "present_question")

@@ -1,0 +1,8 @@
+{#- qgen_repair.j2 -- single repair attempt after a parse failure -#}
+Your previous reply was not valid JSON for the required schema. Reason: {{ reason }}.
+
+Re-emit ONLY the JSON object, with no markdown fences, no explanation and no trailing text:
+{"questions":[{"prompt":str,"knowledge_tag":str,"multi_select":bool,"why_this_matters":str,"options":[{"label":str,"answer_tag":str}]}]}
+
+Previous reply:
+{{ offending }}

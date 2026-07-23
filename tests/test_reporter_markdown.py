@@ -12,7 +12,11 @@ from backend.reporter import ReportGenerator
 def _seed(db: DatabaseManager, project_id: str, run_id: str, session_id: str) -> None:
     profile = {
         "budget": {"monthly_cost_ceiling": 0.0, "daily_token_budget": 250.0},
-        "providers": {"access_tier": "free_only", "providers": ["free_open"]},
+        "providers": {
+            "profile": "test-free",
+            "access_tier": "free_only",
+            "providers": ["free_open"],
+        },
         "service": {},
         "quality": {},
     }
@@ -72,6 +76,9 @@ def test_reporter_appends_single_markdown(
     assert "## Profile v1" in text
     assert "`groq-free`" in text          # attempts table cell
     assert "delivered" in text
+    # The routing profile the snapshot was stamped with, not just its tier:
+    # "free_only" alone cannot distinguish test-free from a $0-ceiling default.
+    assert "profile=`test-free`" in text
     assert "access_tier=`free_only`" in text
     assert "Prefer free endpoints." in text
     assert "```json" in text               # profile JSON fence
@@ -99,3 +106,32 @@ def test_reporter_is_single_file_append(
     # Header written exactly once; each run appends one dated section.
     assert text.count("# Wait-Time Optimizer — Session Reports") == 1
     assert text.count("## Profile v1") == 2
+
+
+def test_report_records_why_no_questions(
+    db: DatabaseManager,
+    project_id: str,
+    run_session: tuple[str, str],
+    tmp_path: Path,
+) -> None:
+    """A session that offered nothing says *why*, not merely that it did not.
+
+    ``degraded_reason`` has no database home -- it lives on the in-process
+    PrepHandle -- so the reason travels as a keyword from finalize_session.
+    Before it did, the report recorded "_No questions were offered_" with
+    nothing anywhere explaining it, and ``generate`` took no ``note`` at all.
+    """
+    run_id, session_id = run_session
+    _seed(db, project_id, run_id, session_id)
+
+    report_md = tmp_path / "session_reports.md"
+    gen = ReportGenerator(db, repo_root=tmp_path, report_md=report_md)
+    gen.generate(
+        session_id=session_id,
+        run_id=run_id,
+        note="No questions this session — there are no files here to analyse.",
+    )
+
+    text = report_md.read_text(encoding="utf-8")
+    assert "_No questions were offered in this session._" in text
+    assert "there are no files here to analyse" in text

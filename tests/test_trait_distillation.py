@@ -249,4 +249,38 @@ def test_migrate_v6_to_v7(tmp_path: Path) -> None:
     assert version == 7
     assert "trait_distill_digest_count" in project_cols
     assert "origin" in trait_cols
-    assert _SCHEMA_VERSION == 7
+    assert _SCHEMA_VERSION == 9
+
+
+def test_migrate_v7_to_v8_is_idempotent(tmp_path: Path) -> None:
+    """v8 must land cleanly on a fresh DB and survive a second application."""
+    path = tmp_path / "v7.db"
+    manager = DatabaseManager(path)
+    manager.initialize_database()
+    with manager.connection() as conn:
+        # Re-running on an already-migrated file must not raise: every ALTER is
+        # guarded and every CREATE is IF NOT EXISTS.
+        manager._migrate_v7_to_v8(conn)
+        manager._migrate_v7_to_v8(conn)
+        mcq_cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(mcq_questions)").fetchall()
+        }
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        retired = conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM mcq_questions
+            WHERE project_id IS NULL AND active = 1
+            """
+        ).fetchone()["n"]
+    manager.close()
+    assert "sketch_fingerprint" in mcq_cols
+    assert {"repo_sketches", "project_knowledge", "session_question_log"} <= tables
+    assert "slider_definitions" not in tables
+    assert "slider_responses" not in tables
+    assert int(retired) == 0

@@ -1,0 +1,8 @@
+{#- _codebase_context.j2 — facts the user confirmed about their own repo -#}
+<codebase_knowledge>
+{% for fact in ctx.knowledge %}
+  <fact tag="{{ fact.tag | xml_escape }}"
+        confidence="{{ '%.2f' | format(fact.confidence) }}"
+        question="{{ fact.question | xml_escape }}">{{ fact.answer | xml_escape }}</fact>
+{% endfor %}
+</codebase_knowledge>

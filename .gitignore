@@ -36,6 +36,9 @@ htmlcov/
 session_reports.md
 reports/
 
+# Local throwaway workspaces (benchmarks, spikes, screenshots)
+.tmp_*/
+
 # IDE / OS
 .idea/
 .vscode/

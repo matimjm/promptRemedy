@@ -9,11 +9,12 @@ import logging
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Slot
 
 from .bridge import UiBridge
+from .budget import read_limits, write_limits
 from .database import DatabaseManager
 from .gateway import CompletionResult, GatewayService, NetworkPolicyService
 from .memory import MemoryManager
@@ -24,14 +25,24 @@ from .orchestrator import (
     build_wait_session_graph,
     create_checkpointer,
 )
+from .prep import (
+    EGRESS_OFF,
+    EGRESS_ON,
+    WORKSPACE_EGRESS_SETTING,
+    PrepService,
+    workspace_egress_state as _workspace_egress_state,
+)
 from .privacy import PrivacyFirewall
 from .prompt_assembly import AssembledPrompt, PromptAssembler
 from .providers import (
     DEFAULT_PROFILE,
+    KEY_PROVIDERS,
     ProvidersConfig,
     ProvidersError,
     default_providers_path,
+    has_api_key,
     load_providers_config,
+    routing_context,
 )
 from .reporter import ReportGenerator
 from .session_store import (
@@ -39,8 +50,8 @@ from .session_store import (
     ensure_project,
     insert_optimizer_run,
     insert_run_session,
-    load_slider_catalog,
     utc_now as _utc_now,
+    write_app_setting,
 )
 
 __all__ = [
@@ -52,13 +63,25 @@ __all__ = [
     "ensure_project",
     "insert_optimizer_run",
     "insert_run_session",
-    "load_slider_catalog",
     "resolve_provider_profile",
 ]
 
 logger = logging.getLogger(__name__)
 
 PROVIDER_PROFILE_SETTING = "provider_profile"
+
+# shutdown() runs on the GUI thread from ``aboutToQuit``: long enough for a prep
+# thread to reach its next cancel checkpoint, short enough not to hang the quit.
+_PREP_JOIN_TIMEOUT_S = 3.0
+
+# Reported before providers.toml is loaded and whenever the active profile
+# cannot be resolved; mirrors orchestrator._ZERO_COST_PROVIDERS. Understating
+# reach is always safe, overstating it is not.
+_ZERO_COST_ROUTING: dict[str, Any] = {
+    "profile": DEFAULT_PROFILE,
+    "access_tier": "free_only",
+    "providers": [],
+}
 
 
 def resolve_provider_profile(
@@ -94,30 +117,44 @@ class SessionError(Exception):
     """Raised when session ignition or row setup fails."""
 
 
-def _slider_row_for_qml(payload: dict[str, Any]) -> dict[str, Any]:
-    """Map orchestrator slider payload to Overlay catalog keys."""
-    min_value = float(payload.get("min_value", payload.get("min", 0)))
-    return {
-        "sliderKey": str(payload.get("slider_key") or payload.get("item_id") or ""),
-        "label": str(payload.get("label") or ""),
-        "min": min_value,
-        "max": float(payload.get("max_value", payload.get("max", 100))),
-        "step": float(payload.get("step", 1)),
-        "unit": payload.get("unit") or "",
-        "default": float(payload.get("default_value", payload.get("default", min_value))),
-        "category": payload.get("category") or "",
-    }
+def _prep_key_probe(
+    providers: ProvidersConfig, profile_name: str
+) -> Callable[[], bool]:
+    """Build prep's credential probe for one routing profile.
 
+    Prep is pinned to ``profile_name`` -- the zero-cost ``test-free`` profile,
+    whose deployments are free-tier only (groq / google / openrouter /
+    mistral). A probe that accepted *any* keyring entry let a BYOK-only user
+    (an Anthropic key and nothing else) through: every free deployment then
+    failed auth and took a process-lifetime block in
+    ``GatewayService._add_auth_block`` -- including ``google``, which the
+    memory lanes need for embeddings. So check only the providers this profile
+    can actually reach.
 
-def _ui_question_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Add camelCase aliases expected by QML without dropping snake_case."""
-    out = dict(payload)
-    if out.get("kind") == "slider":
-        row = _slider_row_for_qml(out)
-        out.update(row)
-        out["min_value"] = row["min"]
-        out["max_value"] = row["max"]
-    return out
+    Resolution stays lazy (the probe runs on the prep thread, so a key added in
+    Settings takes effect on the next session without a restart) and fails
+    closed on every error.
+    """
+
+    def _probe() -> bool:
+        try:
+            deployments = providers.profile(profile_name).deployments
+        except ProvidersError:
+            logger.exception("Prep profile %r is unusable", profile_name)
+            return False
+        reachable = sorted({d.provider for d in deployments} & set(KEY_PROVIDERS))
+        if not reachable:
+            logger.warning(
+                "Prep profile %r has no keyring-backed provider", profile_name
+            )
+            return False
+        try:
+            return any(has_api_key(name) for name in reachable)
+        except Exception:  # noqa: BLE001 -- keyring backends vary
+            logger.exception("Could not read API key statuses")
+            return False
+
+    return _probe
 
 
 class BridgeAnswerPort(QueueAnswerPort):
@@ -129,12 +166,9 @@ class BridgeAnswerPort(QueueAnswerPort):
 
     def emit_question(self, session_id: str, payload: dict[str, Any]) -> None:
         super().emit_question(session_id, payload)
-        ui_payload = _ui_question_payload(payload)
         self._bridge.bind_answer_port(self, session_id=session_id)
         self._bridge.set_phase("ASKING")
-        if ui_payload.get("kind") == "slider":
-            self._bridge.set_slider_catalog([_slider_row_for_qml(ui_payload)])
-        self._bridge.present_question(ui_payload)
+        self._bridge.present_question(dict(payload))
 
 
 class SessionController(QObject):
@@ -173,7 +207,7 @@ class SessionController(QObject):
         self._worker: threading.Thread | None = None
         self._active_run_id: str | None = None
         self._active_session_id: str | None = None
-        self._full_slider_catalog: list[dict[str, Any]] = []
+        self._prep: PrepService | None = None
         self._policy: NetworkPolicyService | None = None
         self._firewall: PrivacyFirewall | None = None
         self._gateway: GatewayService | None = None
@@ -204,6 +238,41 @@ class SessionController(QObject):
     def active_provider_profile(self) -> str:
         return self._provider_profile
 
+    def routing_snapshot(self) -> dict[str, Any]:
+        """Access tier and provider names for the active routing profile.
+
+        Read by the orchestrator (profile snapshot) and by the assembler (the
+        ``<provider_context>`` block). Falls back to the zero-cost posture
+        before bootstrap has loaded providers.toml, so nothing ever claims paid
+        access it does not have.
+
+        The spend ceiling is folded in for the same reason the zero-spend trait
+        folds it in (see on_wait_started): while the ceiling is $0 the gateway's
+        budget gate drops every priced deployment, so calling the `default`
+        profile "mixed" would promise the model BYOK reach the gateway is about
+        to refuse.
+        """
+        providers = self._providers
+        if providers is None:
+            return dict(_ZERO_COST_ROUTING)
+        try:
+            monthly_usd, _daily_k = self.get_budget_limits()
+        except sqlite3.Error:
+            logger.exception("Budget read failed; reporting zero-cost routing")
+            monthly_usd = 0.0
+        try:
+            return routing_context(
+                providers,
+                self._provider_profile,
+                spend_authorised=monthly_usd > 0.0,
+            )
+        except ProvidersError:
+            logger.exception(
+                "Unknown routing profile %s; reporting zero-cost",
+                self._provider_profile,
+            )
+            return dict(_ZERO_COST_ROUTING)
+
     def set_provider_profile(self, name: str) -> None:
         """Validate, apply to gateway + controller, persist to app_settings."""
         if self._providers is None or self._gateway is None:
@@ -231,12 +300,63 @@ class SessionController(QObject):
         )
         self._bridge.set_active_provider_profile(self._provider_profile)
 
-    def bootstrap(self) -> None:
-        """Initialize DB, catalog, gateway, orchestrator context, and graph."""
-        self._db.initialize_database()
+    def _push_budget_to_bridge(self) -> None:
+        monthly, daily_k = self.get_budget_limits()
+        self._bridge.set_budget_display(monthly, daily_k)
+
+    # -- workspace-analysis consent -------------------------------------------
+
+    def workspace_egress_state(self) -> str:
+        """``"on"`` / ``"off"`` / ``""`` when the user has not decided yet."""
+        return _workspace_egress_state(self._db)
+
+    def set_workspace_egress(self, enabled: bool) -> None:
+        """Persist the user's decision and reflect confirmed state to the UI.
+
+        Writing *either* value also records that a decision was made, which is
+        what retires the one-time disclosure. There is no third write that means
+        "ask me later": the undecided state exists only before the first click.
+        """
+        value = EGRESS_ON if enabled else EGRESS_OFF
         with self._db.connection() as conn:
-            self._full_slider_catalog = load_slider_catalog(conn)
-        self._bridge.set_slider_catalog(self._full_slider_catalog)
+            write_app_setting(conn, WORKSPACE_EGRESS_SETTING, value)
+        self._push_consent_to_bridge()
+        logger.info("Workspace analysis egress set to %s", value)
+
+    def _push_consent_to_bridge(self) -> None:
+        state = self.workspace_egress_state()
+        self._bridge.set_workspace_egress(
+            enabled=state == EGRESS_ON,
+            decided=state in (EGRESS_ON, EGRESS_OFF),
+        )
+
+    def get_budget_limits(self) -> tuple[float, float]:
+        """Effective (monthly USD ceiling, daily k-token budget)."""
+        with self._db.connection() as conn:
+            return read_limits(conn)
+
+    def set_budget_limits(
+        self, monthly_usd: float, daily_tokens_k: float
+    ) -> None:
+        """Validate and persist the spend ceilings to ``app_settings``.
+
+        The gateway reads that table on every dispatch, so there is no cache
+        to invalidate -- the next budget_gate already sees the new value.
+        """
+        with self._db.connection() as conn:
+            monthly, daily_k = write_limits(
+                conn, monthly_usd=monthly_usd, daily_tokens_k=daily_tokens_k
+            )
+        self._push_budget_to_bridge()
+        logger.info(
+            "Budget ceilings set monthly_usd=%.2f daily_tokens_k=%.0f",
+            monthly,
+            daily_k,
+        )
+
+    def bootstrap(self) -> None:
+        """Initialize DB, gateway, prep service, orchestrator context, graph."""
+        self._db.initialize_database()
 
         self._providers = load_providers_config(self._providers_path)
         self._provider_profile = resolve_provider_profile(
@@ -253,7 +373,11 @@ class SessionController(QObject):
             providers=self._providers,
             profile_name=self._provider_profile,
         )
-        self._assembler = PromptAssembler(self._db, repo_root=self._repo_root)
+        self._assembler = PromptAssembler(
+            self._db,
+            repo_root=self._repo_root,
+            routing=self.routing_snapshot,
+        )
 
         self._memory = MemoryManager(
             self._db, gateway=self._gateway, firewall=self._firewall
@@ -266,23 +390,42 @@ class SessionController(QObject):
         self._bridge.bind_answer_port(self._answers)
         self._bridge.bind_credentials(self._gateway)
         self._bridge.bind_profiles(self)
+        self._bridge.bind_budget(self)
+        self._bridge.bind_consent(self)
         self._bridge.bind_session(self, workspace=str(self._repo_root))
         self._bridge.refreshApiKeyStatuses()
         self._push_profiles_to_bridge()
+        self._push_budget_to_bridge()
+        self._push_consent_to_bridge()
+
+        self._prep = PrepService(
+            self._db,
+            gateway=self._gateway,
+            firewall=self._firewall,
+            bridge=self._bridge,
+            repo_root=self._repo_root,
+            # Pinned, never inherited from the active profile: CLAUDE.md
+            # guarantees the zero-cost route, and the probe below must
+            # interrogate exactly the profile prep will dispatch on, so the
+            # two are given the same constant rather than allowed to drift.
+            profile_name=DEFAULT_PROFILE,
+            api_key_probe=_prep_key_probe(self._providers, DEFAULT_PROFILE),
+        )
 
         self._ctx = OrchestratorContext(
             db=self._db,
             memory=self._memory,
             answers=self._answers,
             reporter=self._reporter,
+            prep=self._prep,
+            routing=self.routing_snapshot,
         )
         saver, cp_conn = create_checkpointer(self._db.db_path)
         self._checkpointer_conn = cp_conn
         self._graph = build_wait_session_graph(self._ctx, checkpointer=saver)
         logger.info(
-            "SessionController bootstrapped db=%s catalog=%d profile=%s",
+            "SessionController bootstrapped db=%s profile=%s",
             self._db.db_path,
-            len(self._full_slider_catalog),
             self._provider_profile,
         )
 
@@ -354,7 +497,12 @@ class SessionController(QObject):
             self._bridge.bind_answer_port(
                 self._answers, session_id=state["session_id"]
             )
-            self._bridge.set_phase("WAITING")
+            # Clear the previous session's prep prose (including any "no
+            # questions" reason) so it cannot be misread as this session's.
+            self._bridge.push_prep_status("", 0)
+            # Matches state["phase"], so the graph's first streamed chunk
+            # re-affirms this rather than clobbering it.
+            self._bridge.set_phase("PREPARING")
             self._bridge.set_run_status("running")
 
             worker = threading.Thread(
@@ -400,10 +548,20 @@ class SessionController(QObject):
 
     def shutdown(self) -> None:
         """Release checkpointer connection and close the database pool."""
+        # Ask prep to stop first: it checks between steps, so the joins below
+        # are realistic instead of always timing out mid-write.
+        if self._prep is not None:
+            self._prep.cancel_all()
         with self._lock:
             worker = self._worker
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
+        # Then wait for the prep threads themselves. They own pooled
+        # connections and close their own llm_runs row; closing the pool
+        # underneath one produced DatabaseError tracebacks and left that row
+        # stuck at 'running'.
+        if self._prep is not None:
+            self._prep.cancel_all(join_timeout_s=_PREP_JOIN_TIMEOUT_S)
         if self._checkpointer_conn is not None:
             try:
                 self._checkpointer_conn.close()
@@ -416,13 +574,11 @@ class SessionController(QObject):
             logger.exception("Failed closing DatabaseManager")
 
     def _prepare_session(self, workspace: str) -> WaitSessionState:
+        """Fast SQLite only -- this runs on the GUI thread under the lock."""
         if self._graph is None or self._ctx is None:
             raise SessionError("SessionController.bootstrap() was not called")
 
         with self._db.connection() as conn:
-            queue = build_question_queue(conn)
-            if not queue:
-                raise SessionError("Question catalog is empty; cannot start session")
             project_id = ensure_project(conn, workspace)
             run_id, session_id = insert_run_session(conn, project_id)
             snap = conn.execute(
@@ -435,13 +591,37 @@ class SessionController(QObject):
             ).fetchone()
             profile_version = int(snap["version"]) if snap else 0
 
+        # The zero-spend commitment used to be inferred from a slider answer.
+        # It now holds when either lever guarantees it: a profile with no
+        # priced deployment, or a $0 ceiling that strips priced ones at the
+        # gate. Deriving it from the profile alone would assert "free tier
+        # only" into every prompt for a user who just authorised spend.
+        if self._memory is not None:
+            monthly_usd, _daily_k = self.get_budget_limits()
+            self._memory.ensure_zero_spend_trait(
+                project_id,
+                zero_spend=(
+                    self._provider_profile == DEFAULT_PROFILE
+                    or monthly_usd <= 0.0
+                ),
+            )
+
+        # Analysis starts now, on its own thread, so questions exist by the
+        # time the graph reaches ASKING. An empty queue is a legal outcome:
+        # prepare_questions fills it, and should_continue routes an empty one
+        # straight to aggregation rather than failing the session.
+        if self._prep is not None:
+            self._prep.start(
+                project_id=project_id, session_id=session_id, workspace=workspace
+            )
+
         return {
             "session_id": session_id,
             "project_id": project_id,
             "run_id": run_id,
             "llm_run_status": "running",
-            "phase": "WAITING",
-            "question_queue": queue,
+            "phase": "PREPARING",
+            "question_queue": [],
             "answers_delta": [],
             "profile_version": profile_version,
             "error": None,
@@ -478,10 +658,23 @@ class SessionController(QObject):
                 self._bridge.set_run_status(
                     str(final.get("llm_run_status") or "succeeded")
                 )
-            # Restore full catalog after single-question ASKING swaps.
-            self._bridge.set_slider_catalog(self._full_slider_catalog)
+                # prepStatus is the one channel the IDLE reset in `finally`
+                # does not rewrite -- which is exactly why the "no questions"
+                # reason goes there rather than into phase or run status. QML
+                # falls back to bridge.prepStatus for the Questions-tab
+                # placeholder, so the user reads it.
+                message = str(final.get("error") or "")
+                if message:
+                    self._bridge.push_prep_status(message, 0)
+                    logger.warning(
+                        "Wait session ended with no questions session_id=%s: %s",
+                        session_id,
+                        message,
+                    )
             logger.info("Wait session graph finished session_id=%s", session_id)
         finally:
+            if self._prep is not None:
+                self._prep.forget(session_id)
             with self._lock:
                 self._active_run_id = None
                 self._active_session_id = None

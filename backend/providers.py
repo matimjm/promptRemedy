@@ -27,6 +27,7 @@ __all__ = [
     "has_api_key",
     "keyring_service_name",
     "load_providers_config",
+    "routing_context",
     "store_api_key",
 ]
 
@@ -265,6 +266,42 @@ def load_providers_config(path: Path | str) -> ProvidersConfig:
         emb_dims,
     )
     return config
+
+
+def routing_context(
+    config: ProvidersConfig,
+    profile_name: str,
+    *,
+    spend_authorised: bool = True,
+) -> dict[str, Any]:
+    """Describe where a routing profile can actually send traffic.
+
+    The four preference MCQs that used to answer "which tier?" are retired, so
+    providers.toml is the only truth about routing.
+
+    ``spend_authorised`` is the caller's answer to "is there any money to
+    spend?". With a $0 monthly ceiling ``GatewayService.budget_gate`` drops
+    every priced deployment, so reporting ``mixed`` would promise the model
+    BYOK reach the gateway is about to refuse; the reachable set is then
+    exactly the zero-cost deployments. Callers with no view of the budget leave
+    it True and get the pure providers.toml derivation.
+    """
+    spec = config.profile(profile_name)
+    reachable = [
+        dep for dep in spec.deployments if spend_authorised or dep.is_zero_cost
+    ]
+    zero = [dep for dep in reachable if dep.is_zero_cost]
+    if not reachable or len(zero) == len(reachable):
+        tier = "free_only"
+    elif not zero:
+        tier = "byok"
+    else:
+        tier = "mixed"
+    names: list[str] = []
+    for dep in reachable:
+        if dep.provider not in names:
+            names.append(dep.provider)
+    return {"profile": profile_name, "access_tier": tier, "providers": names}
 
 
 def keyring_service_name() -> str:

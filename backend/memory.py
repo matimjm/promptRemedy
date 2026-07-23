@@ -26,6 +26,7 @@ from .database import DatabaseManager
 from .models import (
     EpisodeItem,
     EpochSummary,
+    KnowledgeItem,
     MemoryBundle,
     SessionDigest,
     TraitCategory,
@@ -44,6 +45,8 @@ __all__ = [
     "EMBEDDING_DIMS",
     "EPOCH_TOKEN_CAP",
     "FOLD_BATCH_SIZE",
+    "KNOWLEDGE_RECONFIRM_DAYS",
+    "KNOWLEDGE_UNKNOWN_TAG",
     "MODERATE_CONFIDENCE",
     "RECENT_HORIZON",
     "RRF_K",
@@ -52,6 +55,7 @@ __all__ = [
     "MemoryManager",
     "cosine_topk",
     "estimate_tokens",
+    "knowledge_reconfirm_cutoff",
     "pack_f32",
     "rrf_fuse",
     "unpack_f32",
@@ -64,6 +68,16 @@ CONFIRMATION_CLOSE_FRACTION = 0.30
 MODERATE_CONFIDENCE = 0.55
 DECAY_HALF_LIFE_SESSIONS = 24.0
 DECAY_THRESHOLD = 0.35
+# A codebase fact suppresses its question for this long. After that the question
+# is offered again and the answer either re-confirms it (+0.15) or supersedes it.
+# Calendar days, not sessions: a renamed directory rots a fact whether or not the
+# engineer ran a wait session that week.
+KNOWLEDGE_RECONFIRM_DAYS = 45
+# answer_tag of the auto-appended "Not sure / varies" escape option. It is a
+# declined answer, not a fact: _upsert_knowledge stores it with status
+# 'unknown' so prompt assembly (status = 'active') can never quote it, and
+# question_gen imports it from here so the tag has exactly one definition.
+KNOWLEDGE_UNKNOWN_TAG = "unknown"
 _FLOAT_TOL = 1e-9
 RRF_K = 60
 EMBEDDING_DIMS = 768
@@ -175,6 +189,24 @@ def _utc_now() -> str:
     )
 
 
+def knowledge_reconfirm_cutoff(now: str | None = None) -> str:
+    """Timestamp before which an answered question becomes askable again.
+
+    Emitted in the same wire format as :func:`_utc_now`
+    (``YYYY-MM-DDTHH:MM:SSZ``) so it can be compared lexicographically against
+    ``project_knowledge.last_confirmed`` without parsing every row.
+    """
+    moment = (
+        datetime.fromisoformat(now.replace("Z", "+00:00"))
+        if now
+        else datetime.now(timezone.utc)
+    )
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    cutoff = moment - timedelta(days=KNOWLEDGE_RECONFIRM_DAYS)
+    return cutoff.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 def _values_equal(left: Any, right: Any) -> bool:
     if isinstance(left, float) and isinstance(right, (int, float)):
         return abs(float(left) - float(right)) <= _FLOAT_TOL
@@ -193,25 +225,11 @@ def _payloads_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
 # Trait mapping (table-driven)
 # ---------------------------------------------------------------------------
 
-_SLIDER_TRAIT_KEYS: dict[str, tuple[str, TraitCategory]] = {
-    "monthly_cost_ceiling": ("budget.monthly_cost_ceiling", "budget"),
-    "daily_token_budget": ("budget.daily_token_budget", "budget"),
-    "latency_budget_ms": ("service.latency_budget_ms", "service"),
-    "peak_requests_per_min": ("service.peak_requests_per_min", "service"),
-    "min_context_window": ("quality.min_context_window", "quality"),
-    "quality_floor": ("quality.quality_floor", "quality"),
-}
-
 _MCQ_CATEGORY_TO_TRAIT: dict[str, TraitCategory] = {
     "providers": "providers",
     "privacy": "workflow",
     "service": "service",
 }
-
-
-def _slider_statement(slider_key: str, value: float, unit: str | None) -> str:
-    unit_s = f" {unit}" if unit else ""
-    return f"Project constraint {slider_key} is set to {value:g}{unit_s}."
 
 
 def _mcq_statement(question_id: str, profile_tag: str) -> str:
@@ -339,6 +357,7 @@ class MemoryManager:
                 self._rule_lane_consolidate(
                     conn,
                     project_id=project_id,
+                    session_id=session_id,
                     answers_delta=list(answers_delta),
                 )
                 self._apply_decay(conn, project_id=project_id)
@@ -1132,21 +1151,24 @@ class MemoryManager:
     ) -> str:
         sentences: list[str] = []
         for answer in answers_delta:
-            kind = answer.get("kind")
-            if kind == "slider":
-                key = str(answer.get("slider_key", ""))
-                value = answer.get("value")
-                unit_row = conn.execute(
-                    "SELECT unit FROM slider_definitions WHERE slider_key = ?",
-                    (key,),
+            if answer.get("kind") != "mcq":
+                continue
+            tag = str(answer.get("profile_tag", ""))
+            qid = str(answer.get("question_id", ""))
+            if ":" in tag:
+                row = conn.execute(
+                    """
+                    SELECT q.prompt AS prompt, o.label AS label
+                    FROM mcq_questions q
+                    JOIN mcq_options o ON o.option_id = ?
+                    WHERE q.question_id = ?
+                    """,
+                    (str(answer.get("option_id", "")), qid),
                 ).fetchone()
-                unit = unit_row["unit"] if unit_row else None
-                unit_s = f" {unit}" if unit else ""
-                sentences.append(f"Set {key} to {value}{unit_s}.")
-            elif kind == "mcq":
-                tag = str(answer.get("profile_tag", ""))
-                qid = str(answer.get("question_id", ""))
-                sentences.append(f"Selected {tag} for {qid}.")
+                if row is not None:
+                    sentences.append(f"{row['prompt']} {row['label']}.")
+                    continue
+            sentences.append(f"Selected {tag} for {qid}.")
         sentences.append(f"Run via {provider}/{model} ended {status}.")
         # Keep at most two sentences (prefer answer + run, or first answer + run).
         if len(sentences) == 1:
@@ -1163,55 +1185,260 @@ class MemoryManager:
         *,
         project_id: str,
         answers_delta: Sequence[Mapping[str, Any]],
+        session_id: str = "",
     ) -> None:
         now = _utc_now()
+        knowledge: list[Mapping[str, Any]] = []
         for answer in answers_delta:
-            kind = answer.get("kind")
-            if kind == "slider":
-                self._upsert_slider_trait(conn, project_id, answer, now)
-            elif kind == "mcq":
+            if answer.get("kind") != "mcq":
+                continue
+            # A namespaced profile_tag ("architecture:single_module") marks a
+            # codebase answer. Those become durable knowledge; only the legacy
+            # preference vocabulary still folds into traits.
+            if ":" in str(answer.get("profile_tag", "")):
+                knowledge.append(answer)
+            else:
                 self._upsert_mcq_trait(conn, project_id, answer, now)
+        if knowledge:
+            self._consolidate_knowledge(
+                conn, project_id, knowledge, now, session_id=session_id
+            )
 
-    def _upsert_slider_trait(
+    def _consolidate_knowledge(
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        answers: Sequence[Mapping[str, Any]],
+        now: str,
+        *,
+        session_id: str = "",
+    ) -> None:
+        """Retire contradicted answers once per question, then upsert each pick.
+
+        The sweep runs before any row of this batch exists, so the outcome does
+        not depend on the order the deltas arrive in. A multi-select confirm can
+        neither retire its own siblings (the per-delta sweep did, via their
+        older ``source_session_id``) nor silently reset the history of an option
+        that was merely re-picked.
+        """
+        selected: dict[str, list[str]] = {}
+        for answer in answers:
+            question_id = str(answer.get("question_id") or "")
+            profile_tag = str(answer.get("profile_tag") or "")
+            if not question_id or ":" not in profile_tag:
+                raise MemoryStoreError(
+                    f"Malformed codebase answer delta question_id={question_id!r}"
+                )
+            answer_tag = profile_tag.split(":", 1)[1]
+            tags = selected.setdefault(question_id, [])
+            if answer_tag not in tags:
+                tags.append(answer_tag)
+
+        for question_id, tags in selected.items():
+            placeholders = ",".join("?" for _ in tags)
+            conn.execute(
+                f"""
+                UPDATE project_knowledge SET status = 'superseded'
+                WHERE project_id = ? AND question_id = ?
+                  AND status IN ('active', 'unknown', 'stale')
+                  AND answer_tag NOT IN ({placeholders})
+                """,
+                (project_id, question_id, *tags),
+            )
+
+        for answer in answers:
+            self._upsert_knowledge(
+                conn, project_id, answer, now, session_id=session_id
+            )
+
+    def _upsert_knowledge(
         self,
         conn: sqlite3.Connection,
         project_id: str,
         answer: Mapping[str, Any],
         now: str,
+        *,
+        session_id: str = "",
     ) -> None:
-        slider_key = str(answer["slider_key"])
-        value = float(answer["value"])
-        mapping = _SLIDER_TRAIT_KEYS.get(slider_key)
-        if mapping is None:
-            logger.warning("No trait map for slider_key=%s; skipping", slider_key)
-            return
-        trait_key, category = mapping
-        unit_row = conn.execute(
-            "SELECT unit FROM slider_definitions WHERE slider_key = ?",
-            (slider_key,),
-        ).fetchone()
-        unit = unit_row["unit"] if unit_row else None
-        payload = {"slider_key": slider_key, "value": value}
-        statement = _slider_statement(slider_key, value, unit)
-        self._upsert_trait(
-            conn,
-            project_id=project_id,
-            trait_key=trait_key,
-            category=category,
-            statement=statement,
-            value_payload=payload,
-            now=now,
-        )
-        if slider_key == "monthly_cost_ceiling" and abs(value) <= _FLOAT_TOL:
-            self._upsert_trait(
-                conn,
-                project_id=project_id,
-                trait_key="budget.zero_spend_commitment",
-                category="budget",
-                statement=ZERO_SPEND_STATEMENT,
-                value_payload={"slider_key": slider_key, "value": 0.0},
-                now=now,
+        """Record one answered codebase question as a durable project fact.
+
+        Runs inside ``finalize_session``'s transaction, so the knowledge write
+        is atomic with the digest. Call it through ``_consolidate_knowledge``:
+        retiring the options the engineer did *not* pick is that method's job,
+        and doing it here, per delta, is what made a multi-select confirm
+        supersede its own re-affirmed sibling.
+        """
+        question_id = str(answer.get("question_id") or "")
+        option_id = str(answer.get("option_id") or "")
+        profile_tag = str(answer.get("profile_tag") or "")
+        if not question_id or not option_id or ":" not in profile_tag:
+            raise MemoryStoreError(
+                f"Malformed codebase answer delta question_id={question_id!r}"
             )
+        knowledge_tag, answer_tag = profile_tag.split(":", 1)
+
+        row = conn.execute(
+            """
+            SELECT q.prompt AS prompt, o.label AS label
+            FROM mcq_questions q
+            JOIN mcq_options o ON o.question_id = q.question_id
+            WHERE q.question_id = ? AND o.option_id = ?
+            """,
+            (question_id, option_id),
+        ).fetchone()
+        if row is None:
+            raise MemoryStoreError(
+                f"No catalog row for question_id={question_id} option_id={option_id}"
+            )
+        question_text = str(row["prompt"])
+        answer_label = str(row["label"])
+        statement = f"{question_text} {answer_label}"
+        value_json = json.dumps(
+            {
+                "question_id": question_id,
+                "option_id": option_id,
+                "knowledge_tag": knowledge_tag,
+                "answer_tag": answer_tag,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+        target_status = (
+            "unknown" if answer_tag == KNOWLEDGE_UNKNOWN_TAG else "active"
+        )
+        existing = conn.execute(
+            """
+            SELECT knowledge_id, evidence_count, confidence
+            FROM project_knowledge
+            WHERE project_id = ? AND question_id = ? AND answer_tag = ?
+              AND status IN ('active', 'unknown', 'stale')
+            ORDER BY last_confirmed DESC, knowledge_id DESC
+            LIMIT 1
+            """,
+            (project_id, question_id, answer_tag),
+        ).fetchone()
+        if existing is not None:
+            # Re-confirmed: the same answer given again is stronger evidence.
+            # source_session_id follows the confirmation (it is provenance, and
+            # a stale one used to make the row look like an older session's).
+            # status is rewritten from the answer_tag, so a decayed fact revives
+            # with its history and an escape answer can never be promoted.
+            conn.execute(
+                """
+                UPDATE project_knowledge
+                SET evidence_count = ?, confidence = ?, last_confirmed = ?,
+                    statement = ?, answer_label = ?, question_text = ?,
+                    status = ?,
+                    source_session_id = COALESCE(?, source_session_id)
+                WHERE knowledge_id = ?
+                """,
+                (
+                    int(existing["evidence_count"]) + 1,
+                    min(1.0, float(existing["confidence"]) + 0.15),
+                    now,
+                    statement,
+                    answer_label,
+                    question_text,
+                    target_status,
+                    session_id or None,
+                    str(existing["knowledge_id"]),
+                ),
+            )
+            return
+
+        conn.execute(
+            """
+            INSERT INTO project_knowledge (
+                knowledge_id, project_id, question_id, knowledge_tag,
+                question_text, answer_label, answer_tag, statement, value_json,
+                confidence, evidence_count, first_seen, last_confirmed,
+                status, source_session_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                uuid7(),
+                project_id,
+                question_id,
+                knowledge_tag,
+                question_text,
+                answer_label,
+                answer_tag,
+                statement,
+                value_json,
+                0.55,
+                now,
+                now,
+                target_status,
+                session_id or None,
+            ),
+        )
+
+    def list_knowledge(
+        self, project_id: str, *, limit: int = 20
+    ) -> list[KnowledgeItem]:
+        """Active codebase facts, most recently confirmed first."""
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT question_id, knowledge_tag, question_text, answer_label,
+                       answer_tag, statement, confidence, last_confirmed
+                FROM project_knowledge
+                WHERE project_id = ? AND status = 'active'
+                ORDER BY confidence DESC, last_confirmed DESC
+                LIMIT ?
+                """,
+                (project_id, limit),
+            ).fetchall()
+        return [
+            KnowledgeItem(
+                question_id=str(r["question_id"]),
+                knowledge_tag=str(r["knowledge_tag"]),
+                question_text=str(r["question_text"]),
+                answer_label=str(r["answer_label"]),
+                answer_tag=str(r["answer_tag"]),
+                statement=str(r["statement"]),
+                confidence=float(r["confidence"]),
+                last_confirmed=str(r["last_confirmed"]),
+            )
+            for r in rows
+        ]
+
+    def ensure_zero_spend_trait(self, project_id: str, *, zero_spend: bool) -> None:
+        """Keep the zero-spend commitment trait in step with the two levers.
+
+        The monthly-ceiling slider used to be the only writer of this trait.
+        The guarantee now follows the routing profile *or* the ``app_settings``
+        monthly ceiling: either a profile with no priced deployment, or a $0
+        ceiling that strips priced deployments at the budget gate.
+        """
+        if not project_id:
+            return
+        now = _utc_now()
+        try:
+            with self._db.connection() as conn:
+                if zero_spend:
+                    self._upsert_trait(
+                        conn,
+                        project_id=project_id,
+                        trait_key="budget.zero_spend_commitment",
+                        category="budget",
+                        statement=ZERO_SPEND_STATEMENT,
+                        value_payload={"monthly_cost_ceiling": 0.0},
+                        now=now,
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE project_traits SET status = 'superseded'
+                        WHERE project_id = ?
+                          AND trait_key = 'budget.zero_spend_commitment'
+                          AND status = 'active'
+                        """,
+                        (project_id,),
+                    )
+        except sqlite3.Error:
+            logger.exception("ensure_zero_spend_trait failed project_id=%s", project_id)
 
     def _upsert_mcq_trait(
         self,
@@ -1424,6 +1651,44 @@ class MemoryManager:
                 logger.info(
                     "Trait decayed trait_id=%s effective=%.3f sessions_since=%d",
                     trait["trait_id"],
+                    effective,
+                    n,
+                )
+
+        # Codebase facts age on the same curve. They are not deleted: 'stale'
+        # drops them out of prompt_assembly.load_context (status = 'active') and
+        # hands the question straight back to build_question_queue, which lets a
+        # rotted fact be corrected -- the only correction path there is.
+        active_facts = conn.execute(
+            """
+            SELECT knowledge_id, confidence, last_confirmed
+            FROM project_knowledge
+            WHERE project_id = ? AND status = 'active'
+            """,
+            (project_id,),
+        ).fetchall()
+        for fact in active_facts:
+            last_confirmed = str(fact["last_confirmed"])
+            sessions_since = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM session_digests
+                WHERE project_id = ? AND created_at > ?
+                """,
+                (project_id, last_confirmed),
+            ).fetchone()
+            n = int(sessions_since["n"]) if sessions_since else 0
+            confidence = float(fact["confidence"])
+            effective = confidence * (0.5 ** (n / DECAY_HALF_LIFE_SESSIONS))
+            if effective < DECAY_THRESHOLD:
+                conn.execute(
+                    "UPDATE project_knowledge SET status = 'stale' "
+                    "WHERE knowledge_id = ?",
+                    (fact["knowledge_id"],),
+                )
+                logger.info(
+                    "Knowledge stale knowledge_id=%s effective=%.3f "
+                    "sessions_since=%d",
+                    fact["knowledge_id"],
                     effective,
                     n,
                 )

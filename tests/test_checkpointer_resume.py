@@ -34,19 +34,23 @@ def _answer_loop(
             time.sleep(0.01)
             continue
         seen.add(item_id)
+        options = q.get("options") or []
         port.push_answer(
             session_id,
             {
-                "kind": "slider",
-                "slider_key": q.get("slider_key", item_id),
-                "value": float(q.get("default_value", 0)),
+                "kind": "mcq",
+                "question_id": q.get("question_id", item_id),
+                "option_id": options[0]["option_id"] if options else "",
             },
         )
 
 
 @pytest.mark.slow
 def test_checkpointer_resume_after_capture(
-    db: DatabaseManager, project_id: str, run_session: tuple[str, str]
+    db: DatabaseManager,
+    project_id: str,
+    run_session: tuple[str, str],
+    codebase_questions: list[str],
 ) -> None:
     run_id, session_id = run_session
     port = QueueAnswerPort()
@@ -71,7 +75,9 @@ def test_checkpointer_resume_after_capture(
         "run_id": run_id,
         "llm_run_status": "running",
         "phase": "WAITING",
-        "question_queue": ["monthly_cost_ceiling", "daily_token_budget"],
+        # A pre-filled queue passes straight through prepare_questions, which
+        # is what makes resume skip prep entirely.
+        "question_queue": list(codebase_questions),
         "answers_delta": [],
         "profile_version": 0,
         "error": None,

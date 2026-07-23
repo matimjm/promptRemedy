@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from PySide6.QtCore import QCoreApplication
@@ -17,6 +18,7 @@ from backend.providers import (
 from backend.session import (
     PROVIDER_PROFILE_SETTING,
     SessionController,
+    _prep_key_probe,
     resolve_provider_profile,
 )
 
@@ -177,3 +179,116 @@ def test_bridge_set_provider_profile_slot(
     bridge.setProviderProfile("default")
     assert ctrl.active_provider_profile() == "default"
     assert bridge.activeProviderProfile == "default"
+
+
+def test_prep_probe_only_counts_the_prep_profile_providers(providers) -> None:
+    """Prep dispatches on `test-free`, so only its providers may clear the gate.
+
+    The old probe accepted any keyring entry. A BYOK-only user (an Anthropic
+    key and nothing else) therefore passed it, every free deployment then
+    failed auth, and each took a process-lifetime block in the gateway --
+    including `google`, which the embedding deployment shares, so the memory
+    lanes' drain died with them.
+    """
+    probe = _prep_key_probe(providers, DEFAULT_PROFILE)
+    with patch("backend.session.has_api_key", side_effect=lambda p: p == "anthropic"):
+        assert probe() is False
+    with patch("backend.session.has_api_key", side_effect=lambda p: p == "groq"):
+        assert probe() is True
+
+
+def test_prep_probe_fails_closed(providers) -> None:
+    """Never dispatch on a profile we cannot read or a keyring we cannot reach.
+
+    A false positive here is not a failed request: it is a permanent auth block
+    on the whole free tier, so both failure modes must answer False.
+    """
+    assert _prep_key_probe(providers, "no-such-profile")() is False
+    with patch("backend.session.has_api_key", side_effect=RuntimeError("no backend")):
+        assert _prep_key_probe(providers, DEFAULT_PROFILE)() is False
+
+
+def test_routing_snapshot_follows_set_provider_profile(
+    db: DatabaseManager,
+) -> None:
+    """The Settings tab → prompt path: switching profiles changes the block.
+
+    ``<provider_context>`` had never rendered (every persisted profile_tag is
+    namespaced, so the tag derivation it keyed on dropped every row) and the
+    snapshot bucket said `free_only` whatever the live profile was.
+    """
+    app = QCoreApplication.instance() or QCoreApplication([])
+    del app
+
+    bridge = UiBridge()
+    ctrl = SessionController(
+        bridge=bridge,
+        repo_root=REPO_ROOT,
+        db=db,
+        providers_path=REPO_ROOT / "providers.toml",
+    )
+    ctrl.bootstrap()
+    ctrl.set_budget_limits(10.0, 250.0)
+
+    assert ctrl.routing_snapshot() == {
+        "profile": "test-free",
+        "access_tier": "free_only",
+        "providers": ["groq", "google", "openrouter", "mistral"],
+    }
+
+    ctrl.set_provider_profile("default")
+    live = ctrl.routing_snapshot()
+    assert live["profile"] == "default"
+    assert live["access_tier"] == "mixed"
+    assert "anthropic" in live["providers"]
+
+
+def test_routing_snapshot_is_free_only_while_the_ceiling_is_zero(
+    db: DatabaseManager,
+) -> None:
+    """Don't promise BYOK reach the budget gate is going to refuse.
+
+    With the default $0 ceiling ``budget_gate`` strips every priced deployment,
+    so the `default` profile is effectively its free lane -- exactly the same
+    reasoning that makes ``ensure_zero_spend_trait`` look at both levers.
+    """
+    app = QCoreApplication.instance() or QCoreApplication([])
+    del app
+
+    bridge = UiBridge()
+    ctrl = SessionController(
+        bridge=bridge,
+        repo_root=REPO_ROOT,
+        db=db,
+        providers_path=REPO_ROOT / "providers.toml",
+    )
+    ctrl.bootstrap()
+    ctrl.set_provider_profile("default")
+
+    grounded = ctrl.routing_snapshot()
+    assert grounded["profile"] == "default"
+    assert grounded["access_tier"] == "free_only"
+    assert "anthropic" not in grounded["providers"]
+
+    ctrl.set_budget_limits(5.0, 250.0)
+    assert ctrl.routing_snapshot()["access_tier"] == "mixed"
+
+
+def test_routing_snapshot_before_bootstrap_is_zero_cost(
+    db: DatabaseManager,
+) -> None:
+    """No providers.toml loaded yet → claim nothing beyond the free tier."""
+    app = QCoreApplication.instance() or QCoreApplication([])
+    del app
+
+    ctrl = SessionController(
+        bridge=UiBridge(),
+        repo_root=REPO_ROOT,
+        db=db,
+        providers_path=REPO_ROOT / "providers.toml",
+    )
+    assert ctrl.routing_snapshot() == {
+        "profile": DEFAULT_PROFILE,
+        "access_tier": "free_only",
+        "providers": [],
+    }

@@ -1,0 +1,26 @@
+{#- qgen_facet.j2 -- one scoped slice of the repo sketch -#}
+REPOSITORY: {{ sketch.workspace }} ({{ sketch.file_count }} files{% if sketch.truncated %}, extract truncated{% endif %})
+LANGUAGES: {% for ext, n in sketch.languages[:5] %}{{ n }} {{ ext }}{% if not loop.last %}, {% endif %}{% endfor %}
+
+
+FOCUS: {{ facet.title }}
+EXTRACT
+{% for line in facet.evidence %}
+{{ line }}
+{% endfor %}
+{% if known %}
+
+ALREADY KNOWN (do not re-ask)
+{% for k in known %}
+- {{ k }}
+{% endfor %}
+{% endif %}
+{% if asked %}
+
+ALREADY ASKED THIS SESSION (do not restate)
+{% for a in asked %}
+- {{ a }}
+{% endfor %}
+{% endif %}
+
+Produce at most {{ max_questions }} questions about {{ facet.title }} for this repository. JSON object only.

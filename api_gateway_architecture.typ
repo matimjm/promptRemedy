@@ -529,16 +529,25 @@ reaches a terminal state, keeping the run monitor's queries trivial while the
 attempt log retains full forensic detail — which deployment failed, how often, and how
 much each detour cost.
 
-The same numbers close the loop with the profile system. Before any network I/O, the
-budget gate sums the current month's `cost_usd` and the day's tokens from
-`gateway_attempts` and compares them against the latest profile snapshot's
-`monthly_cost_ceiling` and `daily_token_budget`. A request that would breach the
-ceiling is not sent in degraded form — deployments that would bill are simply removed
-from the eligible list, and if nothing remains the request ends as `budget_blocked`
-without touching the network. Because `monthly_cost_ceiling` defaults to \$0, a fresh
-unfunded install is structurally incapable of spending money: the gate strips every
-priced deployment before the first byte leaves the machine, and the app runs entirely
-on the free tier until the user both adds a key and raises the ceiling.
+The same numbers close the loop with the settings system. Before any network I/O, the
+budget gate sums the current month's `cost_usd` and the day's *priced* tokens from
+`gateway_attempts` and compares them against `monthly_cost_ceiling` and
+`daily_token_budget`, both read from `app_settings` where the Settings tab writes
+them (the profile snapshot mirrors them so a report can show what was in force).
+A request that would breach the ceiling is not sent in degraded form — deployments
+that would bill are simply removed from the eligible list, and if nothing remains the
+request ends as `budget_blocked` without touching the network. Because
+`monthly_cost_ceiling` defaults to \$0, a fresh unfunded install is structurally
+incapable of spending money: the gate strips every priced deployment before the first
+byte leaves the machine, and the app runs entirely on the free tier until the user
+both adds a key and raises the ceiling on the Settings tab.
+
+Both ceilings gate *priced* deployments only. A zero-cost deployment is never removed
+by the budget gate, and free-tier usage is not counted toward the daily token cap at
+all. The two are one invariant with one purpose: background lanes — question
+generation, the embedding drain, reflection — run on the free tier, so they can
+never starve the engineer's own foreground run. A token cap exists to bound spend,
+and no amount of free usage is spend.
 
 = Gateway Profiles in `providers.toml`
 

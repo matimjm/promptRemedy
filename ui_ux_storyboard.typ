@@ -1,7 +1,7 @@
 // ui_ux_storyboard.typ — The Wait-Time Optimizer
-// UI/UX component storyboard: PySide6 + Qt Quick (QML) shell, FluentWinUI3 dark
-// style, presented as a tray-resident, opaque centered card that surfaces only
-// while a model wait is in flight.
+// UI/UX component storyboard: PySide6 + Qt Quick (QML) shell rendered with the
+// app's own Controls style (qml/Remedy), presented as a tray-resident, opaque
+// centered card that surfaces only while a model wait is in flight.
 // Diagrams built with the `facade` package per project convention.
 
 #import "@preview/facade:0.1.0": *
@@ -23,17 +23,19 @@
 
 // Fluent-dark-inspired palette, so the component-tree figures read like the
 // dark UI they describe.
-#let ui-bg = rgb("#26262b")       // opaque card fill (reads as a foreground window)
-#let ui-panel = rgb("#2f2f34")    // layer fill: title bar, cards, chips
-#let ui-well = rgb("#1a1a1a")     // recessed wells: tracks, section headers
-#let ui-border = rgb("#3f3f3f")   // card / control stroke
-#let ui-edge = rgb("#57575d")     // crisp outer surface border
-#let ui-ink = rgb("#ffffff")      // text primary
-#let ui-muted = rgb("#a6a6ad")    // text secondary
-#let ui-accent = rgb("#60cdff")   // Fluent accent (light in dark theme)
-#let ui-on-accent = rgb("#0b2436") // text on accent fills
-#let ui-success = rgb("#6ccb5f")  // Fluent system success (dark theme)
-#let ui-danger = rgb("#ff99a4")   // Fluent system critical (dark theme)
+// Mirrors qml/AppTheme/Theme.qml exactly. Change both together.
+#let ui-bg = rgb("#131316")       // the card fill
+#let ui-panel = rgb("#1C1C21")    // raised: selected row, input well
+#let ui-well = rgb("#1C1C21")     // same single raised step -- only two exist
+#let ui-border = rgb("#2A2A31")   // hairline separator / control stroke
+#let ui-edge = rgb("#2A2A31")     // the card's own hairline edge
+#let ui-ink = rgb("#EDEDF0")      // text primary
+#let ui-muted = rgb("#9C9CA6")    // text secondary
+#let ui-faint = rgb("#6B6B75")    // text tertiary: labels, hints, chrome
+#let ui-accent = rgb("#5AC8E8")   // interactive state only
+#let ui-on-accent = rgb("#06232E") // text on accent fills
+#let ui-success = rgb("#63C68A")  // terminal: succeeded
+#let ui-danger = rgb("#E0708A")   // terminal: failed / cancelled
 
 // Dark diagram helpers.
 #let ui-node(body, ..args) = dg-rect(
@@ -44,25 +46,6 @@
 )
 #let ui-note(body) = text(size: 8pt, style: "italic", fill: ui-muted, body)
 // Note variant for accent-filled elements — dark ink, since the accent is light.
-#let ui-note-accent(body) = text(size: 8pt, style: "italic", fill: rgb("#28506b"), body)
-#let ui-chip(body) = dg-rect(
-  text(fill: ui-muted, size: 8pt, body),
-  fill: ui-well,
-  stroke: 0.5pt + ui-border,
-  radius: 8pt,
-  inset: (x: 7pt, y: 3pt),
-)
-// A slider drawn to scale: filled track, thumb, remaining track.
-#let ui-slider(frac, width: 84pt) = box(width: width, height: 9pt, stack(
-  dir: ltr,
-  spacing: 0pt,
-  box(height: 9pt, width: frac * (width - 9pt), align(horizon,
-    box(height: 3pt, width: 100%, fill: ui-accent, radius: 1.5pt))),
-  box(height: 9pt, align(horizon,
-    circle(radius: 4pt, fill: ui-accent, stroke: 1pt + ui-ink))),
-  box(height: 9pt, width: (1 - frac) * (width - 9pt), align(horizon,
-    box(height: 3pt, width: 100%, fill: ui-border, radius: 1.5pt))),
-))
 // A progress-ring state, drawn as a stroked ring with a glyph inside.
 #let ui-ring(glyph, sub, color: ui-accent) = circle(
   radius: 24pt,
@@ -75,13 +58,21 @@
     text(fill: ui-muted, size: 6.5pt, sub),
   )),
 )
+#let ui-note-accent(body) = text(size: 8pt, style: "italic", fill: rgb("#28506b"), body)
+#let ui-chip(body) = dg-rect(
+  text(fill: ui-muted, size: 8pt, body),
+  fill: ui-well,
+  stroke: 0.5pt + ui-border,
+  radius: 8pt,
+  inset: (x: 7pt, y: 3pt),
+)
 
 #align(center)[
   #text(size: 20pt, weight: "bold")[Wait-Time Optimizer]
   #v(0.2em)
   #text(size: 13pt)[UI/UX Component Storyboard]
   #v(0.1em)
-  #text(size: 9pt, fill: luma(100))[PySide6 · Qt Quick (QML) · FluentWinUI3 dark · opaque centered card · tray-resident — local · strict · robust]
+  #text(size: 9pt, fill: luma(100))[PySide6 · Qt Quick (QML) · custom `Remedy` Controls style · opaque centered card · tray-resident — local · strict · robust]
 ]
 #v(1.2em)
 
@@ -107,9 +98,13 @@ properties are *bound*, never assigned imperatively. The Python side owns all st
 QML renders whatever the bindings currently evaluate to, exactly as a React tree
 re-renders from props — except that Qt's bindings are fine-grained, so a changed
 value invalidates only the nodes that read it. The visual foundation is the
-*FluentWinUI3* style for Qt Quick Controls (with *Material* dark as the
-cross-platform fallback), selected once before the engine loads, so every control
-inherits the Fluent look without per-component styling:
+app's *own* Controls style, `qml/Remedy`, selected once before the engine loads.
+Each of its files re-implements one control against `QtQuick.Templates`, so
+nothing on screen is a stock widget wearing a colour override; `Basic` catches
+anything the style does not define. The stock FluentWinUI3 style was dropped
+deliberately — it is image-asset driven and documented by Qt as incomplete, so
+its ceiling was the style's rather than QML's, and it cost a measured median
+587 ms to load against 404 ms for `Remedy`:
 
 ```python
 import sys
@@ -119,7 +114,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 app = QApplication(sys.argv)
 app.setQuitOnLastWindowClosed(False)        # tray-resident: hiding the card must not quit
-QQuickStyle.setStyle("FluentWinUI3")        # Material as cross-platform fallback
+QQuickStyle.setStyle("Remedy")              # qml/Remedy; Basic as the fallback
+QQuickStyle.setFallbackStyle("Basic")       # resolved from the QML import path
 
 engine = QQmlApplicationEngine()
 engine.rootContext().setContextProperty("bridge", ui_bridge)  # UiBridge(QObject)
@@ -148,9 +144,9 @@ ApplicationWindow {
     Rectangle {
         id: surface
         anchors.fill: parent
-        radius: 12
-        color: "#26262b"          // opaque foreground fill — no translucency
-        border.color: "#57575d"   // crisp edge to lift it off any wallpaper
+        radius: 14
+        color: "#131316"          // opaque foreground fill — no translucency
+        border.color: "#2A2A31"   // hairline edge; depth comes from the shadow
     }
 }
 ```
@@ -165,9 +161,9 @@ Color stays sparing and semantic: layer
 fills a step lighter than the base for the title bar, cards and chips; recessed wells
 a step darker; text in Fluent's primary/secondary ramp (Segoe UI Variable, with
 Cascadia Mono reserved for values, units, hashes and identifiers). One accent —
-Fluent's light-on-dark `#60cdff`, carrying dark ink on filled controls — is reserved
-for *interactive state*: the filled span of a slider track, the checked MCQ choice,
-the selected tab, the indeterminate sweep of the run ring. Green and red appear in
+`#5AC8E8`, carrying dark ink on filled controls — is reserved
+for *interactive state*: the selected MCQ option and its keycap,
+the primary action, the category eyebrow, the indeterminate sweep of the run ring. Green and red appear in
 exactly one place, the run monitor's terminal states, so a flash of color in
 peripheral vision always means "your prompt finished."
 
@@ -176,10 +172,14 @@ property change flows through a declared `Behavior` — `NumberAnimation` or
 `ColorAnimation`, 150–200 ms, `Easing.OutCubic` — so transitions are fluid by
 construction rather than choreographed by hand: panel switches, the collapse and
 expansion of the overlay, the accent flash acknowledging a committed answer. Nothing
-else moves. Interaction is keyboard-first once the overlay holds focus: `Shortcut`
-items map digits `1`–`9` to MCQ options, `Enter` confirms, `S` skips, the focused
-`Slider` already understands arrow keys (one step) and `Shift`+arrows (ten), and
-`Tab` walks the focus chain. The entire title bar is a `DragHandler` that delegates
+else moves, and every animation is gated on `visible` as well as on state — an
+infinite animation on a `StackLayout` page nobody can see keeps the render loop
+awake at 60 fps, which measured 28.5% CPU behind a *static* question before it
+was fixed. Depth is a sibling `RectangularShadow` rather than `layer.effect`, so
+the card is never re-blurred frame by frame. Interaction is keyboard-first once
+the overlay holds focus: `Shortcut` items map digits `1`–`5` to the MCQ options,
+`Enter` confirms, `S` skips, `Esc` hides to the tray, and `Tab` walks the focus
+chain. Every keycap drawn on screen has a real `Shortcut` behind it. The entire title bar is a `DragHandler` that delegates
 to `overlay.startSystemMove()` — native window dragging with no geometry math — and a
 checkable pin `ToolButton` controls the always-on-top flag for the rare session where
 the overlay should yield.
@@ -188,11 +188,23 @@ the overlay should yield.
 
 The scene tree is deliberately shallow: a frameless transparent `ApplicationWindow`,
 one rounded surface `Rectangle` that owns the opaque fill and border, and a
-`ColumnLayout` dividing the card into the three permanent bands — title bar, content,
-status bar. The content band pairs a `TabBar` with a `StackLayout` whose `currentIndex`
-is bound to the bar, so exactly one of the four panels — Sliders, Questions, Run,
-Settings — is instantiated visibly at a time and switching is a single property change
-animated by a `Behavior`.
+`ColumnLayout` dividing the card into its bands — title bar, an optional consent
+disclosure, and the content stage.
+
+There is no `TabBar`. The visible view is *derived* from the session phase and the
+live question, never assigned:
+
+#block(inset: (left: 6pt))[
+  `settingsMode` → `settings` · a live question → `question` ·
+  `PREPARING` → `prep` · `DONE` → `done` · otherwise → `run`
+]
+
+A question arriving clears both `settingsMode` and `userHidden`, so it always
+reaches the screen. That ordering is the whole design: the earlier tabbed shell
+could strand a live question behind the Settings tab, or render it into a window
+the engineer had dismissed, until the orchestrator's 300 s answer timeout failed
+the session. Both paths are now regression-tested in
+`tests/test_overlay_shell.py`.
 
 #figure(
   dg-rect(
@@ -240,7 +252,6 @@ animated by a `Behavior`.
             align-items: "center",
             dg-row(
               gap: 0.3em,
-              ui-node([Sliders #linebreak() #ui-note[TabButton]]),
               dg-rect(
                 text(fill: ui-on-accent, size: 8.5pt)[Questions #linebreak() #ui-note-accent[TabButton · selected]],
                 fill: ui-accent,
@@ -252,7 +263,6 @@ animated by a `Behavior`.
             dg-row(
               gap: 0.6em,
               align-items: "start",
-              ui-node([Slider panel #linebreak() #ui-note[§ 3.1]]),
               ui-node([MCQ panel #linebreak() #ui-note[§ 3.2]]),
               ui-node([Run monitor #linebreak() #ui-note[§ 3.3]]),
               ui-node([Settings panel #linebreak() #ui-note[§ 3.4]]),
@@ -285,112 +295,77 @@ animated by a `Behavior`.
 
 = Panel Storyboards
 
-== Continuous Slider Panel
+== Workspace Analysis Status
 
-The slider panel is where continuous constraints are tuned — spend ceilings, token
-budgets, latency ceilings. Its structure mirrors the backend catalog exactly, and in QML
-that correspondence is literal: a `Repeater` instantiates one delegate per row of the
-model the bridge exposes from `slider_definitions`, grouped by category, so the panel
-is entirely data-driven and never needs a code change when the catalog grows. Each
-delegate is a `RowLayout` of caption, `Slider` and readout, where every visual detail
-is a binding — the range from the definition record, the readout text from the live
-`value`, its color from the `pressed` state — and each binding animates through a
-declared `Behavior`:
+Before any question exists, the session has to read the repository. That work runs on a
+daemon thread the instant a wait ignites, and the overlay's job is to be honest about
+it rather than to show a spinner with no subject. The `PREPARING` phase selects the Run
+tab, and a dedicated `prepStatus` string — narrating "Reading the workspace…",
+"Preparing questions about promptRemedy…", "Analysing promptRemedy… 3 ready" — sits
+under the run label:
 
 ```qml
-component SliderRow: RowLayout {
-    required property var def          // one slider_definitions row
-    Label  { text: def.label }
-    Slider {
-        id: input
-        from: def.min; to: def.max; stepSize: def.step
-        snapMode: Slider.SnapAlways
-        Layout.fillWidth: true
-        onPressedChanged: if (!pressed) bridge.sliderCommitted(def.sliderKey, value)
-    }
-    Label {
-        text: input.value + " " + def.unit
-        font.family: "Cascadia Mono"
-        color: input.pressed ? Ui.accent : Ui.textMuted
-        Behavior on color { ColorAnimation { duration: 150 } }
-    }
+Label {
+    text: bridge.prepStatus
+    visible: text.length > 0
+    color: Ui.textMuted
+    wrapMode: Text.WordWrap
+    horizontalAlignment: Text.AlignHCenter
 }
 ```
 
-Dragging is cheap and local — the binding graph updates only the readout — and only
-releasing the thumb *commits*: the `pressed` edge invokes the bridge slot, the row
-flashes accent, and a `sliderCommitted` event enters the backend.
+`prepStatus` is deliberately its own channel. The session controller streams the graph
+with `stream_mode: "values"` and rewrites both `sessionPhase` and `runStatusText` from
+*every* chunk, so prose parked on either would be overwritten within milliseconds. The
+prep worker emits `prepStatusChanged` and a queued slot performs the property write, so
+QML only ever reads state mutated on the GUI thread.
 
-#figure(
-  dg-rect(
-    header: text(fill: ui-ink, weight: "bold", size: 8.5pt)[
-      Slider panel — `ScrollView` → `ColumnLayout` · `Repeater` over the slider catalog],
-    header-fill: ui-well,
-    fill: ui-bg,
-    stroke: 0.8pt + ui-border,
-    radius: 8pt,
-    inset: (x: 10pt, y: 10pt),
-    dg-col(
-      gap: 0.55em,
-      align-items: "stretch",
-      dg-rect(
-        header: text(fill: ui-muted, size: 8pt, weight: "bold")[
-          category section "budget" — `Label` + delegates],
-        header-fill: ui-well,
-        fill: ui-panel,
-        stroke: 0.5pt + ui-border,
-        dg-col(
-          gap: 0.45em,
-          align-items: "stretch",
-          dg-rect(
-            header: text(fill: ui-muted, size: 7.5pt)[`SliderRow` — `RowLayout` delegate · bindings on range, text, color],
-            header-fill: ui-well,
-            fill: ui-panel,
-            stroke: 0.5pt + ui-border,
-            dg-row(
-              gap: 0.7em,
-              align-items: "center",
-              text(fill: ui-ink, size: 8.5pt)[Monthly API spend ceiling],
-              ui-slider(0.12),
-              text(fill: ui-accent, size: 8.5pt)[`25 USD`],
-            ),
-          ),
-          dg-rect(
-            fill: ui-panel,
-            stroke: 0.5pt + ui-border,
-            dg-row(
-              gap: 0.7em,
-              align-items: "center",
-              text(fill: ui-ink, size: 8.5pt)[Daily token budget],
-              ui-slider(0.30),
-              text(fill: ui-muted, size: 8.5pt)[`250 k tokens`],
-            ),
-          ),
-        ),
-      ),
-      dg-rect(
-        header: text(fill: ui-muted, size: 8pt, weight: "bold")[
-          category section "service"],
-        header-fill: ui-well,
-        fill: ui-panel,
-        stroke: 0.5pt + ui-border,
-        dg-row(
-          gap: 0.7em,
-          align-items: "center",
-          text(fill: ui-ink, size: 8.5pt)[P95 response latency budget],
-          ui-slider(0.26),
-          text(fill: ui-muted, size: 8.5pt)[`8000 ms`],
-        ),
-      ),
-      align(center, text(fill: ui-muted, size: 9pt)[#sym.dots.v #h(4pt)
-        #ui-note[quality section follows — one delegate per active `slider_definitions` row]]),
-    ),
-  ),
-  caption: [Slider panel storyboard. The accent fill and readout are live bindings on
-    the thumb; releasing the thumb commits the value and invokes `sliderCommitted`.],
-  kind: "diagram",
-  supplement: [Figure],
-)
+The same string doubles as the Questions tab's placeholder, which is what the engineer
+sees first: instead of a bare "Waiting for a question…", the card explains that the
+workspace is being read, and — when workspace analysis has not been turned on, when
+there is no API key, or when the network policy is LOCKDOWN — says exactly that while
+still going on to ask locally-derived questions. Degradation is visible, never silent.
+
+That honesty extends to the end of the session. A wait that produces no questions at
+all — an unreadable workspace, a directory with nothing analysable in it — used to
+run silently to `DONE`, writing a profile snapshot and a report section that said
+only "No questions were offered". The graph now carries a reason string out of
+`prepare_questions`, and the overlay keeps it on screen after the phase returns to
+`IDLE`, so the engineer is told *why* rather than left to infer it from a card that
+never appeared.
+
+== Workspace Analysis Consent
+
+The upgrade lane describes the engineer's repository to a third-party endpoint, so
+it does not run until they have said it may. Before the first decision, a card sits
+above the `TabBar` — above, not inside, because the `PREPARING` phase selects the Run
+tab and the engineer deserves to know why *this* session's questions are the plain
+ones regardless of which tab they are looking at. It is deliberately not modal: it
+must never compete with a live question for the click.
+
+The card names what would leave in plain words — the folder name; file and folder
+names, including ones named `auth`, `payment` or `secret`; per-folder counts; which
+config files exist, by name only; README/CLAUDE.md headings; and the answers already
+given — and then, just as plainly, what would not: no file contents, no code, no
+absolute paths. Two buttons, *Share extracts* and *Keep it local*. Either one records
+a decision and retires the card; there is no "ask me later", because the undecided
+state exists only before the first click.
+
+The same control lives permanently at the top of the Settings tab as a `Switch`, and
+it is written with one unusual line:
+
+```qml
+onToggled: {
+    const want = checked
+    checked = Qt.binding(function () { return bridge.workspaceEgressEnabled })
+    bridge.setWorkspaceEgress(want)
+}
+```
+
+Clicking a `Switch` assigns `checked` imperatively and destroys the binding. Re-asserting
+it before the call means the control renders backend-*confirmed* state: if the write
+fails, the switch snaps back to the truth instead of sitting there claiming the extract
+is shared. For a privacy control an optimistic UI is not a convenience, it is a lie.
 
 == Categorical MCQ Panel
 
@@ -398,7 +373,9 @@ Categorical constraints arrive one question at a time, each rendered as a single
 card — a `Frame` on Fluent's layer fill with an 8 px radius — that fills the content
 band. Presenting one card rather than a form keeps each interruption answerable in
 under five seconds, which is the entire premise of the app. The card header carries
-the question prompt and a small category chip; the body lays the options out in a
+the question prompt, a small category chip and the question's `why_this_matters`
+line, so the engineer can see what an assistant will do differently once they answer;
+the body lays the options out in a
 `Flow` of checkable `Button`s bound to one `ButtonGroup` whose `exclusive` property
 is itself a binding on the catalog's `multi_select` flag — the same delegate serves
 both modes, swapping to a `Switch` list when several answers may hold at once. Every
@@ -427,11 +404,17 @@ dealt rather than a form being paged.
         header-fill: ui-well,
         fill: ui-panel,
         stroke: 0.5pt + ui-border,
-        dg-row(
-          gap: 0.6em,
-          align-items: "center",
-          text(fill: ui-ink, size: 9pt, weight: "bold")[How will this project access models?],
-          ui-chip([access]),
+        dg-col(
+          gap: 0.35em,
+          align-items: "stretch",
+          dg-row(
+            gap: 0.6em,
+            align-items: "center",
+            text(fill: ui-ink, size: 9pt, weight: "bold")[Is `backend/` allowed to import from `qml/`?],
+            ui-chip([architecture]),
+          ),
+          text(fill: ui-muted, size: 7.5pt, style: "italic")[
+            Decides where new code belongs instead of guessing the layering.],
         ),
       ),
       dg-rect(
@@ -442,13 +425,14 @@ dealt rather than a form being paged.
         stroke: 0.5pt + ui-border,
         dg-row(
           gap: 0.45em,
-          ui-node([1 · my own API keys]),
+          ui-node([1 · yes, backend/ may]),
           dg-rect(
-            text(fill: ui-on-accent, size: 8.5pt)[2 · free tiers only #linebreak() #ui-note-accent[checked]],
+            text(fill: ui-on-accent, size: 8.5pt)[2 · no, only qml/ may #linebreak() #ui-note-accent[checked]],
             fill: ui-accent,
             stroke: 0.5pt + ui-accent,
           ),
-          ui-node([3 · mixed]),
+          ui-node([3 · independent]),
+          ui-node([4 · not sure]),
         ),
       ),
       dg-rect(
@@ -662,6 +646,28 @@ panel is the one surface summoned deliberately from the tray rather than by a wa
   supplement: [Figure],
 )
 
+
+== Settings Panel — Spend Ceilings
+
+Below the token rows sits the one control that decides whether a paid key can ever be
+used. The gateway's budget gate reads a monthly USD ceiling and a daily k-token budget
+before every dispatch and removes any deployment that would bill when the ceiling
+leaves no headroom. Those two numbers used to be written by the continuous-slider
+panel; when the sliders were retired the readers stayed and the writer vanished, so
+the ceiling sat at \$0 forever and a BYOK key was structurally unreachable with no UI
+to fix it. They now live in `app_settings` and are edited here.
+
+The card carries a live badge — `ZERO SPEND` while the ceiling is \$0, `BILLING
+ENABLED` above it — because the difference matters more than the number. Both fields
+bind `enabled: acceptableInput`: `Number('') === 0` in JavaScript, so a Save with an
+empty field would silently reset the ceiling to zero, which is the failure mode most
+likely to look like a bug in the gateway rather than a slip in the UI.
+
+Raising the ceiling also changes what the app claims about itself. The zero-spend
+commitment injected into every system prompt follows the active routing profile, so an
+engineer who authorises \$10/month no longer has prompts asserting they run
+exclusively on free-tier quotas.
+
 = The UI Bridge — Signals and Slots
 
 Moving the shell into PySide6 collapses the old two-process design into one: the
@@ -704,7 +710,6 @@ Connections {
         dg-col(
           gap: 0.4em,
           align-items: "stretch",
-          dg-rect([Slider delegates], fill: white, stereotype: "invokes"),
           dg-rect([MCQ cards], fill: white, stereotype: "invokes"),
           dg-rect([Run monitor], fill: white, stereotype: "binds"),
           dg-rect([Status bar], fill: white, stereotype: "binds"),
@@ -714,8 +719,6 @@ Connections {
         gap: 0.5em,
         align-items: "stretch",
         align(center, text(size: 7.5pt, fill: luma(60))[`uiReady()` #h(2pt)
-          #text(size: 10pt, fill: luma(90), sym.arrow.r)]),
-        align(center, text(size: 7.5pt, fill: luma(60))[`sliderCommitted(sliderKey, value)` #h(2pt)
           #text(size: 10pt, fill: luma(90), sym.arrow.r)]),
         align(center, text(size: 7.5pt, fill: luma(60))[`mcqSelected(questionId, optionIds)` #h(2pt)
           #text(size: 10pt, fill: luma(90), sym.arrow.r)]),
@@ -760,10 +763,9 @@ as QML `states` on the overlay root with `Transition`s between them, so the UI n
 invents state of its own and every phase change arrives as one animated, interruptible
 motion. While the session is `IDLE` there is nothing on screen at all — the app rests
 in the system tray. The moment a wait is detected the card appears at screen center
-with the run monitor forward (`WAITING`), and when the orchestrator selects a question
-the content band slides to the appropriate panel (`ASKING`) — sliders for a continuous
-item, a card for a categorical one. A commit puts the session briefly in `CAPTURING`,
-acknowledged by the row or card flash, and the loop returns to the monitor between
+while the workspace is read (`PREPARING`), settles into the run monitor (`WAITING`),
+and slides to the question card the moment the orchestrator selects one (`ASKING`).
+A commit puts the session briefly in `CAPTURING`, acknowledged by the card flash, and the loop returns to the monitor between
 questions. When the run reaches a terminal state or the queue empties, aggregation
 happens invisibly (`AGGREGATING` → `SNAPSHOT`) except for a single transient toast —
 "profile v8 saved" — and the ring turns green or red as the session closes (`DONE`).
@@ -775,12 +777,14 @@ the tray to wait for the next long prompt.
   align: (left, left, left),
   table.header([*Phase*], [*Card state*], [*Driven by*]),
   [`IDLE`], [Hidden to the system tray; window not shown.], [—],
-  [`WAITING`], [Card appears at screen center, run monitor forward, ring indeterminate.],
+  [`PREPARING`], [Card appears at screen center; run monitor narrates the analysis.],
+    [`sessionPhaseChanged` · `prepStatusChanged`],
+  [`WAITING`], [Run monitor forward, ring indeterminate.],
     [`sessionPhaseChanged`],
-  [`ASKING`], [Content band slides to slider panel or MCQ card.],
+  [`ASKING`], [Content band slides to the MCQ card.],
     [`questionPayload`],
-  [`CAPTURING`], [Accent flash on the committed row / card.],
-    [`sliderCommitted` · `mcqSelected`],
+  [`CAPTURING`], [Accent flash on the committed card.],
+    [`mcqSelected` · `questionSkipped`],
   [`AGGREGATING` / `SNAPSHOT`], [No panel change; toast "profile v#emph[N] saved".],
     [`profileSnapshotCreated`],
   [`DONE`], [Ring turns green or red; card lingers ~2.5 s, then hides to the tray.],

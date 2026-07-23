@@ -57,7 +57,7 @@ project runs on free tiers or the engineer's own API keys, what the spend and to
 budgets are — never what silicon is under the desk. Assembly follows the same
 discipline as the rest of the system. Templates are data files in a local `prompts/`
 directory, not string fragments buried in Python, so re-wording an instruction never
-requires a code change — the same principle that keeps sliders and MCQs in catalog
+requires a code change — the same principle that keeps questions in catalog
 tables. Rendering is a pure function: the pair (snapshot version, template-set version)
 always produces byte-identical output, and therefore an identical hash. And absence is
 expressed by omission — a constraint the engineer has never answered simply does not
@@ -113,7 +113,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from xml.sax.saxutils import escape as _xml_escape
 
-TEMPLATE_SET_VERSION = "1.0.0"   # participates in the rendered text, hence the hash
+TEMPLATE_SET_VERSION = "2.1.0"   # participates in the rendered text, hence the hash
 
 def build_prompt_env(template_root: Path) -> Environment:
     env = Environment(
@@ -124,7 +124,9 @@ def build_prompt_env(template_root: Path) -> Environment:
         autoescape=False,                        # prompts are not HTML
         auto_reload=False,                       # the template set is immutable at runtime
     )
-    env.filters["xml_escape"] = lambda v: _xml_escape(str(v))
+    # Quote-safe: saxutils.escape covers only & < >, and every interpolation
+    # site below is inside a double-quoted XML attribute.
+    env.filters["xml_escape"] = lambda v: _xml_escape(str(v), {'"': "&quot;"})
     env.globals["template_version"] = TEMPLATE_SET_VERSION
     return env
 ```
@@ -139,6 +141,15 @@ block never existed, which is precisely the omission semantics the design demand
 visible `xml_escape` filter at each interpolation site rather than as invisible
 magic. And because every template is a first-party file shipped with the app, the
 `SandboxedEnvironment` that untrusted templates would demand is unnecessary.)
+
+There is exactly one `xml_escape`, and it escapes the double quote as well as
+`&`, `<` and `>`. A second, attribute-only filter would be more precise and
+strictly worse: it reintroduces the possibility of the wrong filter at one of the
+sixteen interpolation sites, which is how a single answered question containing a
+quote — `In widgetco, is "Widget Ledger" a component?`, a shape the derived
+`d7_domain` rule produces from a document heading — could render malformed XML
+and make `ET.fromstring` fail every subsequent assembly for that project,
+permanently. One always-safe filter cannot be misapplied.
 
 = The Assembly Pipeline
 
@@ -161,7 +172,7 @@ dispatch. Each stage owns one responsibility and hands a stricter object to the 
         dg-row(
           gap: 0.8em,
           dg-rect([`profile_snapshots` #linebreak() #text(size: 8pt, fill: luma(90))[latest `version` per project]], fill: white),
-          dg-rect([`slider_definitions` #linebreak() #text(size: 8pt, fill: luma(90))[labels & units join]], fill: white),
+          dg-rect([`project_knowledge` #linebreak() #text(size: 8pt, fill: luma(90))[confirmed codebase facts]], fill: white),
           dg-rect([`mcq_options` #linebreak() #text(size: 8pt, fill: luma(90))[`profile_tag` vocabulary]], fill: white),
         ),
       ),
@@ -225,8 +236,9 @@ dispatch. Each stage owns one responsibility and hands a stricter object to the 
 )
 
 The context builder deserves the most attention, because it is the pipeline's type
-boundary. The snapshot's `profile_json` is parsed, joined against `slider_definitions`
-for labels and units, and frozen into a `PromptContext` — the *only* object the
+boundary. The snapshot's `profile_json` is parsed, the project's active
+`project_knowledge` rows are read, and the result is frozen into a `PromptContext` — the
+*only* object the
 template layer is ever handed. Templates cannot reach into SQLite, cannot see raw
 response rows, and cannot observe anything the context does not deliberately expose.
 Every collection inside the context is sorted at construction time, which is half of
@@ -234,25 +246,26 @@ the determinism guarantee (the other half is the immutable template set).
 
 ```python
 @dataclass(frozen=True)
-class ConstraintValue:
-    key: str               # slider_key, e.g. "monthly_cost_ceiling"
-    label: str             # human caption from slider_definitions
-    value: float
-    unit: str | None       # "USD", "ms", "k tokens", "req/min"
+class KnowledgeFact:
+    tag: str               # knowledge_tag: architecture, run_test, risk, ...
+    question: str          # what the engineer was asked
+    answer: str            # the option label they chose
+    confidence: float
 
 @dataclass(frozen=True)
 class PromptContext:
     project_name: str
     profile_version: int
-    generated_at: str                            # ISO-8601 UTC
-    sliders: dict[str, list[ConstraintValue]]    # category → answered constraints
-    tags: dict[str, list[str]]                   # MCQ category → profile_tags
+    generated_at: str                        # ISO-8601 UTC
+    tags: dict[str, tuple[str, ...]]         # legacy MCQ category → profile_tags
+    knowledge: tuple[KnowledgeFact, ...]     # confirmed codebase facts
 ```
 
-Note what the context does *not* contain: defaults. If a slider was never answered, its
-`default_value` from the catalog is not smuggled in as a stand-in preference. The
-context carries answered constraints only, so the templates' conditional logic is
-always reasoning about real engineer input.
+Note what the context does *not* contain: guesses. A question the engineer never
+answered contributes nothing, and a namespaced codebase tag is filtered out of `tags`
+so it can only ever reach the model as a `KnowledgeFact`. The context carries confirmed
+answers only, so the templates' conditional logic is always reasoning about real
+engineer input.
 
 = The Template Tree — Modular Instruction Blocks
 
@@ -292,9 +305,7 @@ wording means reading one short file.
           dg-col(
             gap: 0.4em,
             dg-rect(text(size: 8.5pt)[`_provider_context.j2`], stroke: stroke-dashed),
-            dg-rect(text(size: 8.5pt)[`_budget_envelope.j2`], stroke: stroke-dashed),
-            dg-rect(text(size: 8.5pt)[`_service_expectations.j2`], stroke: stroke-dashed),
-            dg-rect(text(size: 8.5pt)[`_quality_bar.j2`], stroke: stroke-dashed),
+            dg-rect(text(size: 8.5pt)[`_codebase_context.j2`], stroke: stroke-dashed),
           ),
         ),
         dg-rect(
@@ -303,7 +314,7 @@ wording means reading one short file.
           fill: white,
           dg-col(
             gap: 0.4em,
-            dg-rect(text(size: 8.5pt)[`_macros.j2` #linebreak() #text(size: 7.5pt, fill: luma(90))[`constraint()` macro]], stroke: 0.5pt + luma(150)),
+            dg-rect(text(size: 8.5pt)[`_memory_context.j2` #linebreak() #text(size: 7.5pt, fill: luma(90))[cross-session recall]], stroke: 0.5pt + luma(150)),
           ),
         ),
       ),
@@ -326,10 +337,8 @@ visible in a dozen lines:
 <project_profile project="{{ ctx.project_name | xml_escape }}"
                  version="{{ ctx.profile_version }}"
                  generated_at="{{ ctx.generated_at }}">
-{% if ctx.tags %}{% include "_provider_context.j2" %}{% endif %}
-{% if ctx.sliders.budget %}{% include "_budget_envelope.j2" %}{% endif %}
-{% if ctx.sliders.service %}{% include "_service_expectations.j2" %}{% endif %}
-{% if ctx.sliders.quality %}{% include "_quality_bar.j2" %}{% endif %}
+{% if ctx.providers %}{% include "_provider_context.j2" %}{% endif %}
+{% if ctx.knowledge %}{% include "_codebase_context.j2" %}{% endif %}
 </project_profile>
 {% include "_response_contract.j2" %}
 </system_prompt>
@@ -340,21 +349,20 @@ context slice, every interpolation escaped, the rigidity of the block declared a
 attribute the downstream model can key on:
 
 ```jinja
-{#- _budget_envelope.j2 — hard spending bounds; included only when answered -#}
-<budget_envelope rigidity="strict">
-{% for c in ctx.sliders.budget | sort(attribute="key") %}
-  <constraint key="{{ c.key }}"
-              unit="{{ c.unit | default('', true) | xml_escape }}">
-    {{- c.value -}}
-  </constraint>
+{#- _codebase_context.j2 — facts the engineer confirmed about their own repo -#}
+<codebase_knowledge>
+{% for fact in ctx.knowledge %}
+  <fact tag="{{ fact.tag | xml_escape }}"
+        confidence="{{ '%.2f' | format(fact.confidence) }}"
+        question="{{ fact.question | xml_escape }}">{{ fact.answer | xml_escape }}</fact>
 {% endfor %}
-</budget_envelope>
+</codebase_knowledge>
 ```
 
 Because `trim_blocks` and `lstrip_blocks` are set, the `{% for %}` scaffolding
 contributes no whitespace, and the inline `{{- … -}}` markers collapse the wrapped
 source onto a single output line: the rendered block is exactly the open tag, one
-indented `constraint` line per answered slider, and the close tag.
+indented `fact` line per confirmed answer, and the close tag.
 
 = Conditional Injection Logic
 
@@ -363,9 +371,9 @@ structure, and they are worth stating precisely because they encode the design's
 philosophical commitment: *the prompt never speaks for the engineer.* A block is
 injected exactly when the snapshot contains at least one real answer in the category it
 describes. When the condition fails the block is omitted entirely — no empty element,
-no placeholder comment — because to a language model an empty `<budget_envelope/>`
-reads as an assertion that no budget exists (that is, spend freely), while a missing
-block correctly reads as silence. Catalog defaults are never rendered as if they were
+no placeholder comment — because to a language model an empty `<codebase_knowledge/>`
+reads as an assertion that nothing is known to be true of this repository, while a
+missing block correctly reads as silence. Catalog defaults are never rendered as if they were
 answers, and a question the engineer explicitly skipped stays skipped: the skip is
 recorded in the response log, but it produces nothing here.
 
@@ -374,23 +382,23 @@ recorded in the response log, but it produces nothing here.
   align: (left, left, left, left),
   table.header([*Block*], [*Source*], [*Injected when*], [*When absent*]),
   [`<identity>`], [static partial], [always], [—],
-  [`<provider_context>`], [`tags` (MCQ `profile_tag`s)],
-    [≥ 1 tag in the snapshot], [omitted entirely],
-  [`<budget_envelope>`], [`sliders["budget"]`],
-    [≥ 1 answered budget slider], [omitted entirely],
-  [`<service_expectations>`], [`sliders["service"]`],
-    [≥ 1 answered service slider], [omitted entirely],
-  [`<quality_bar>`], [`sliders["quality"]`],
-    [≥ 1 answered quality slider], [omitted entirely],
+  [`<provider_context>`], [`providers` (live `providers.toml` profile)],
+    [a routing profile is resolvable], [omitted entirely],
+  [`<codebase_knowledge>`], [`knowledge` (`project_knowledge`)],
+    [≥ 1 confirmed codebase fact], [omitted entirely],
   [`<response_contract>`], [static partial], [always], [—],
 )
 
-Multi-select MCQs need no special machinery. The aggregator already stores one
-`profile_tag` per selected option, so the preferred-providers question answered with
-two choices simply yields two entries in `tags["providers"]`, and the loop in
-`_provider_context.j2` renders two sibling `<tag>` elements. The XML stays flat and
-repetitive on purpose: repeated homogeneous children are trivially parseable and leave
-no ambiguity about how many answers were given.
+Routing context is *not* derived from answers. It used to be read back from the four
+preference MCQs in the seed catalog; those are retired, so every remaining answer
+carries a namespaced `knowledge_tag:answer_tag` and the old `ctx.tags` dict is
+permanently empty — the block had silently stopped rendering while
+`_response_contract.j2` still instructed the model to honour `access_tier`. It now
+comes from the authoritative source: the active `providers.toml` profile, typed as
+`ProviderContext` rather than a flat tag bag so that `free_only`, `test-free` and
+`groq-free` cannot appear as indistinguishable siblings. The XML stays flat and
+repetitive on purpose: repeated homogeneous `<provider>` children are trivially
+parseable and leave no ambiguity about how many deployments are in the fallback order.
 
 = The Final Prompt Structure
 
@@ -412,9 +420,7 @@ no ambiguity about how many answers were given.
           gap: 0.4em,
           align-items: "center",
           dg-rect([`<provider_context>` — access tier & allowed providers as repeated `<tag>` children], fill: white, stroke: stroke-dashed),
-          dg-rect([`<budget_envelope rigidity="strict">` — spend ceiling, token budget], fill: white, stroke: stroke-dashed),
-          dg-rect([`<service_expectations>` — latency budget, peak request rate], fill: white, stroke: stroke-dashed),
-          dg-rect([`<quality_bar>` — context-window floor, quality vs. cost], fill: white, stroke: stroke-dashed),
+          dg-rect([`<codebase_knowledge>` — layout, conventions, risk, how to run], fill: white, stroke: stroke-dashed),
         ),
       ),
       dg-rect([`<response_contract>` #linebreak() #text(size: 8pt, fill: luma(90))[output format & refusal rules — last, for recency]], fill: white),
@@ -433,50 +439,54 @@ the middle so that every constraint is established *before* the user's task arri
 the conversation — the model reads the rules before the request. The response contract
 comes last because instruction-following weighs recent tokens heavily, and the contract
 is the block we can least afford to have drift out of attention. Within the profile,
-rigid blocks precede soft ones: the provider set and the budget are physics (a free
-tier's quota cannot be negotiated with), service expectations are policy, and the
-quality bar is preference — and the document reads in that order of negotiability.
+routing tags precede codebase facts: the provider set is physics (a free tier's quota
+cannot be negotiated with), while what the engineer knows about their repository is the
+substance the model is meant to reason with.
 
-A fully-rendered example, from a snapshot in which the engineer has answered two
-budget sliders, one service slider, and two MCQs — note the quality bar is simply not
-there:
+A fully-rendered example, from a project where the engineer has confirmed three facts
+about their codebase and the routing tags carry over from an older session:
 
 ```xml
-<system_prompt template="1.0.0">
+<system_prompt template="2.1.0">
   <identity>
-    You are the provider-routing planner for an engineering team.
-    You recommend provider, model, and routing choices for the
-    project described in the profile below.
+    <role>Wait-Time Optimizer assistant for this codebase</role>
+    <mission>Apply what the engineer confirmed about their own
+      repository: its layout, conventions, ownership, risky areas,
+      and how it is run and tested.</mission>
   </identity>
   <project_profile project="promptRemedy" version="7"
                    generated_at="2026-07-17T14:02:11Z">
-    <provider_context>
-      <tag category="access_tier">free_tiers_only</tag>
-      <tag category="providers">google_gemini</tag>
-      <tag category="providers">open_free_endpoints</tag>
+    <provider_context access_tier="free_only"
+                     routing_profile="test-free">
+      <provider>groq-free</provider>
     </provider_context>
-    <budget_envelope rigidity="strict">
-      <constraint key="daily_token_budget" unit="k tokens">250.0</constraint>
-      <constraint key="monthly_cost_ceiling" unit="USD">0.0</constraint>
-    </budget_envelope>
-    <service_expectations>
-      <constraint key="latency_budget_ms" unit="ms">8000.0</constraint>
-    </service_expectations>
+    <codebase_knowledge>
+      <fact tag="architecture" confidence="0.70"
+            question="Is backend/ allowed to import from qml/?"
+        >No, only qml/ may depend on backend/</fact>
+      <fact tag="run_test" confidence="0.55"
+            question="Before a change ships, what has to pass in tests?"
+        >Full tests/ suite</fact>
+      <fact tag="risk" confidence="0.55"
+            question="Does a change under backend/gateway.py need extra review?"
+        >Always; treat it as sensitive</fact>
+    </codebase_knowledge>
   </project_profile>
   <response_contract>
-    Treat every constraint above as a hard bound. Never recommend a
-    provider outside the providers tags, and never assume a paid key
-    when access_tier is free_tiers_only. If no option satisfies the
-    profile, say so rather than bending a constraint. Put the final
-    recommendation inside plan tags; do not restate the profile.
+    Treat every codebase_knowledge fact as authoritative for this
+    repository, even where it contradicts a general convention.
+    Cite only facts present in this system prompt; do not invent
+    conventions, owners, or ceilings. If a fact you need is missing,
+    say so explicitly rather than guessing.
   </response_contract>
 </system_prompt>
 ```
 
-The example is the design's honesty test: a `monthly_cost_ceiling` of `0.0` inside a
-`rigidity="strict"` envelope, together with `free_tiers_only`, tells the downstream
-model that unfunded is not an edge case but a first-class profile — the
-recommendation engine must find an answer inside free quotas or admit there is none.
+The example is the design's honesty test. Each fact carries the question that produced
+it, so a downstream model can tell a confirmed answer from an inference, and the
+`confidence` attribute shows how often it has been reconfirmed. Nothing here could have
+been written by someone who had not opened this particular repository — which is the
+entire point of replacing the old preference questionnaire.
 
 = The Provider Layer and the Free-Tier Path
 
@@ -546,7 +556,7 @@ later. The second gate parses the rendered text with `xml.etree.ElementTree` —
 well-formedness check, no schema, no external tooling — which catches the class of
 bug the `xml_escape` filter exists to prevent, in case a future template forgets to
 apply it. The third gate is the golden-file test suite: fixture snapshots at
-characteristic profile states (empty, sliders-only, tags-only, fully answered,
+characteristic profile states (empty, knowledge-only, tags-only, fully answered,
 multi-select) each pin an expected byte-exact rendering, so any template edit shows up
 in review as a readable diff of the actual prompt text — and the whole suite runs
 offline, then end-to-end under the `test-free` profile, costing nothing.

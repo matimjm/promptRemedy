@@ -1,10 +1,11 @@
 """Frozen input models and LangGraph wait-session state for the Wait-Time Optimizer.
 
 These types are the data contracts shared by the UI bridge, SQLite persistence
-layer, and the ``wait_session_graph`` orchestrator. Catalog presentation
-metadata lives on :class:`SliderDefinition`; captured answers are minimal
-:class:`SliderResponse` events. Orchestrator progress is tracked as a plain
-serialisable :class:`WaitSessionState` dict.
+layer, and the ``wait_session_graph`` orchestrator. Wait sessions ask multiple
+choice questions derived from the active workspace; captured answers are
+minimal :class:`McqAnswerDelta` events that become :class:`KnowledgeItem` facts.
+Orchestrator progress is tracked as a plain serialisable
+:class:`WaitSessionState` dict.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import Any, Literal, TypedDict
 __all__ = [
     "EpisodeItem",
     "EpochSummary",
+    "KnowledgeItem",
     "LlmRunStatus",
     "McqAnswerDelta",
     "MemoryBundle",
@@ -23,10 +25,6 @@ __all__ = [
     "ScrubbedArtifact",
     "SessionDigest",
     "SessionPhase",
-    "SliderAnswerDelta",
-    "SliderCategory",
-    "SliderDefinition",
-    "SliderResponse",
     "TraitCategory",
     "TraitItem",
     "TraitStatus",
@@ -46,6 +44,7 @@ NetworkPolicyName = Literal["SCRUBBED_EGRESS", "LOCKDOWN"]
 
 SessionPhase = Literal[
     "IDLE",
+    "PREPARING",
     "WAITING",
     "ASKING",
     "CAPTURING",
@@ -54,40 +53,19 @@ SessionPhase = Literal[
     "DONE",
 ]
 
-SliderCategory = Literal["budget", "service", "quality"]
+KnowledgeTag = Literal[
+    "run_test",
+    "architecture",
+    "conventions",
+    "ownership",
+    "risk",
+    "domain",
+    "constraints",
+]
 
 TraitCategory = Literal["budget", "service", "quality", "providers", "workflow"]
 
 TraitStatus = Literal["active", "decayed", "superseded"]
-
-
-@dataclass(frozen=True)
-class SliderDefinition:
-    """Catalog entry describing a continuous project-constraint slider.
-
-    Definitions are rows in ``slider_definitions`` (data, not code). Soft-delete
-    via ``active`` keeps historical responses referencing retired keys valid.
-    """
-
-    slider_key: str
-    label: str
-    min_value: float
-    max_value: float
-    step: float
-    unit: str | None
-    default_value: float
-    category: SliderCategory
-    active: bool
-
-
-@dataclass(frozen=True)
-class SliderResponse:
-    """Append-only answer event for a single slider in a wait session."""
-
-    session_id: str
-    slider_key: str
-    value: float
-    answered_at: str  # ISO-8601 UTC
 
 
 @dataclass(frozen=True)
@@ -108,15 +86,6 @@ class ScrubbedArtifact:
     certificate: ScrubCertificate
 
 
-class SliderAnswerDelta(TypedDict):
-    """One slider answer captured this session, not yet aggregated."""
-
-    kind: Literal["slider"]
-    slider_key: str
-    value: float
-    answered_at: str
-
-
 class McqAnswerDelta(TypedDict):
     """One MCQ option pick captured this session, not yet aggregated."""
 
@@ -125,6 +94,24 @@ class McqAnswerDelta(TypedDict):
     option_id: str
     profile_tag: str
     answered_at: str
+
+
+@dataclass(frozen=True)
+class KnowledgeItem:
+    """One durable fact the user taught us about their codebase.
+
+    Unlike a trait these never decay: an answer about how the repo is laid out
+    stays true until it is contradicted, not until it grows stale.
+    """
+
+    question_id: str
+    knowledge_tag: str
+    question_text: str
+    answer_label: str
+    answer_tag: str
+    statement: str
+    confidence: float
+    last_confirmed: str
 
 
 @dataclass(frozen=True)
