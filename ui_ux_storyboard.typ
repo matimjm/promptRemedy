@@ -328,11 +328,10 @@ still going on to ask locally-derived questions. Degradation is visible, never s
 
 That honesty extends to the end of the session. A wait that produces no questions at
 all — an unreadable workspace, a directory with nothing analysable in it — used to
-run silently to `DONE`, writing a profile snapshot and a report section that said
-only "No questions were offered". The graph now carries a reason string out of
-`prepare_questions`, and the overlay keeps it on screen after the phase returns to
-`IDLE`, so the engineer is told *why* rather than left to infer it from a card that
-never appeared.
+run silently to `DONE` with no explanation of why. The graph now carries a reason
+string out of `prepare_questions`, and the overlay keeps it on screen after the phase
+returns to `IDLE`, so the engineer is told *why* rather than left to infer it from a
+card that never appeared.
 
 == Workspace Analysis Consent
 
@@ -768,7 +767,7 @@ and slides to the question card the moment the orchestrator selects one (`ASKING
 A commit puts the session briefly in `CAPTURING`, acknowledged by the card flash, and the loop returns to the monitor between
 questions. When the run reaches a terminal state or the queue empties, aggregation
 happens invisibly (`AGGREGATING` → `SNAPSHOT`) except for a single transient toast —
-"profile v8 saved" — and the ring turns green or red as the session closes (`DONE`).
+"Codebase brief updated" — and the ring turns green or red as the session closes (`DONE`).
 The card lingers for a couple of seconds so the outcome registers, then slips back to
 the tray to wait for the next long prompt.
 
@@ -785,7 +784,7 @@ the tray to wait for the next long prompt.
     [`questionPayload`],
   [`CAPTURING`], [Accent flash on the committed card.],
     [`mcqSelected` · `questionSkipped`],
-  [`AGGREGATING` / `SNAPSHOT`], [No panel change; toast "profile v#emph[N] saved".],
+  [`AGGREGATING` / `SNAPSHOT`], [No panel change; toast "Codebase brief updated".],
     [`profileSnapshotCreated`],
   [`DONE`], [Ring turns green or red; card lingers ~2.5 s, then hides to the tray.],
     [`sessionPhaseChanged`],

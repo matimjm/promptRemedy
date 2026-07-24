@@ -235,3 +235,36 @@ def test_entrypoint_markers_are_labels_not_lines(tmp_path: Path) -> None:
     assert "pyproject.toml declares pytest testpaths" in evidence
     assert "--strict-markers" not in evidence
     assert "no:randomly" not in evidence
+
+
+# -- observable import edges (feed the FACT layering question) ----------------
+
+
+def test_architecture_facet_reports_import_edges(tmp_path: Path) -> None:
+    root = tmp_path / "edge-repo"
+    _write(root, "pkg_a/__init__.py")
+    _write(root, "pkg_a/core.py", "from pkg_b import thing\n\ndef run():\n    return thing\n")
+    _write(root, "pkg_b/__init__.py")
+    _write(root, "pkg_b/thing.py", "thing = 1\n")
+
+    arch = sketch_workspace(root).facet("architecture")
+    assert arch is not None
+    evidence = " ".join(arch.evidence)
+    assert "import edge: pkg_a/ -> pkg_b/ (present)" in evidence
+    assert "import edge: pkg_b/ -> pkg_a/ (absent)" in evidence
+
+
+def test_import_edges_do_not_leak_source_lines(tmp_path: Path) -> None:
+    """Only the derived boolean edge leaves the module, never the import line."""
+    root = tmp_path / "edge-secret"
+    _write(root, "svc/__init__.py")
+    _write(
+        root, "svc/app.py",
+        "import os\nSECRET = 'topsecret-xyz'\nfrom lib import util\n",
+    )
+    _write(root, "lib/__init__.py")
+    _write(root, "lib/util.py", "util = 1\n")
+
+    blob = " ".join(line for f in sketch_workspace(root).facets for line in f.evidence)
+    assert "topsecret-xyz" not in blob
+    assert "import edge: svc/ -> lib/ (present)" in blob

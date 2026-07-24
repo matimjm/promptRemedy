@@ -92,12 +92,9 @@ from .providers import (
     store_api_key,
 )
 from .reporter import (
-    GatewayAttemptRow,
     ReportGenerator,
     ReportPaths,
     ReporterError,
-    SessionReportData,
-    SnapshotSummary,
 )
 from .session import (
     BridgeAnswerPort,
@@ -167,7 +164,6 @@ __all__ = [
     "KnowledgeFact",
     "KnowledgeItem",
     "FilesystemPathRecognizer",
-    "GatewayAttemptRow",
     "GatewayError",
     "GatewayExhaustedError",
     "GatewayInvalidRequestError",
@@ -211,13 +207,11 @@ __all__ = [
     "SessionDigest",
     "SessionError",
     "SessionPhase",
-    "SessionReportData",
     "api_key_statuses",
     "clear_api_key",
     "has_api_key",
     "keyring_service_name",
     "store_api_key",
-    "SnapshotSummary",
     "StreamRestoreBuffer",
     "TEMPLATE_SET_VERSION",
     "TERMINAL_RUN_STATUSES",

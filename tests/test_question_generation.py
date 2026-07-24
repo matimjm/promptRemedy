@@ -503,3 +503,101 @@ def test_rendered_facet_prompt_carries_no_file_contents(db, tmp_path) -> None:
             "tok3n",
         ):
             assert secret not in rendered, f"{secret!r} reached the {name} prompt"
+
+
+# -- answerability rubric: FACT vs POLICY -----------------------------------
+
+
+def test_derived_facts_carry_no_intent_language(workspace: Path) -> None:
+    """Every derived FACT question must be settleable by observation."""
+    from backend.question_gen import _INTENT_PATTERNS
+
+    drafts = derive_fallback_questions(sketch_workspace(workspace), limit=99)
+    fact_prompts = [d.prompt for d in drafts if d.kind == "fact"]
+    assert fact_prompts
+    for prompt in fact_prompts:
+        for pattern in _INTENT_PATTERNS:
+            assert not pattern.search(prompt), (prompt, pattern.pattern)
+
+
+def test_derived_policy_questions_are_forward_looking(workspace: Path) -> None:
+    """Derived POLICY questions read as honest going-forward rules."""
+    from backend.question_gen import _POLICY_ESCAPE_LABEL, _POLICY_MARKER_RE
+
+    drafts = derive_fallback_questions(sketch_workspace(workspace), limit=99)
+    policy = [d for d in drafts if d.kind == "policy"]
+    assert policy  # the risk (d6) and test-failure (d8) rules fire for this repo
+    for draft in policy:
+        assert _POLICY_MARKER_RE.search(draft.prompt), draft.prompt
+        # The opt-out is "No preference", not "Not sure", and stays 'unknown'.
+        assert draft.options[-1].label == _POLICY_ESCAPE_LABEL
+        assert draft.options[-1].answer_tag == "unknown"
+
+
+def test_derived_layering_question_is_observable(workspace: Path) -> None:
+    """The flagship layering question names two real dirs and asks about today."""
+    drafts = derive_fallback_questions(sketch_workspace(workspace), limit=99)
+    layering = [d for d in drafts if d.rule_id == "d3_layer"]
+    assert len(layering) == 1
+    draft = layering[0]
+    assert draft.kind == "fact"
+    assert "import from" in draft.prompt and "today?" in draft.prompt
+    tags = {o.answer_tag for o in draft.options}
+    assert {"imports_present", "imports_absent"} <= tags
+
+
+def test_generated_intent_questions_are_rejected(workspace: Path) -> None:
+    """A fact tagged question that asks intent/motive/prediction is dropped."""
+    sketch = sketch_workspace(workspace)
+    for prompt in (
+        "Is billing/invoice.py intentionally large?",
+        "Should billing/invoice.py own charge totalling?",
+        "Why did billing/invoice.py grow so large?",
+    ):
+        assert (
+            parse_generated_questions(_raw(_payload(prompt=prompt)), sketch=sketch) == []
+        )
+
+
+def test_generated_policy_question_is_accepted(workspace: Path) -> None:
+    sketch = sketch_workspace(workspace)
+    draft = _payload(
+        prompt="Going forward, should billing/invoice.py own all charge totalling?",
+        kind="policy",
+        knowledge_tag="ownership",
+        options=[
+            {"label": "Yes, it should own it", "answer_tag": "owns_it"},
+            {"label": "No, spread it out", "answer_tag": "spread_out"},
+        ],
+    )
+    drafts = parse_generated_questions(_raw(draft), sketch=sketch)
+    assert len(drafts) == 1
+    assert drafts[0].kind == "policy"
+    assert drafts[0].options[-1].label == "No preference"
+    assert drafts[0].options[-1].answer_tag == "unknown"
+
+
+def test_generated_policy_without_normative_marker_is_rejected(workspace: Path) -> None:
+    sketch = sketch_workspace(workspace)
+    draft = _payload(
+        prompt="Does billing/invoice.py own all charge totalling?", kind="policy"
+    )
+    assert parse_generated_questions(_raw(draft), sketch=sketch) == []
+
+
+def test_generated_aota_and_absolute_options_are_rejected(workspace: Path) -> None:
+    sketch = sketch_workspace(workspace)
+    aota = _payload(
+        options=[
+            {"label": "billing/invoice.py", "answer_tag": "invoice_owns"},
+            {"label": "All of the above", "answer_tag": "all_above"},
+        ]
+    )
+    absolute = _payload(
+        options=[
+            {"label": "It is always the sole owner", "answer_tag": "always_owner"},
+            {"label": "It shares totalling", "answer_tag": "shares_total"},
+        ]
+    )
+    assert parse_generated_questions(_raw(aota), sketch=sketch) == []
+    assert parse_generated_questions(_raw(absolute), sketch=sketch) == []

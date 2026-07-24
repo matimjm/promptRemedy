@@ -32,8 +32,8 @@ htmlcov/
 .env
 .env.*
 
-# Generated session report log (single rolling Markdown file)
-session_reports.md
+# CODEBASE.md is intentionally tracked: it is regenerated from project_knowledge
+# after each wait session and committed as LLM context for this repository.
 reports/
 
 # Local throwaway workspaces (benchmarks, spikes, screenshots)

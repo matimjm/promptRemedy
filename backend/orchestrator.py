@@ -752,7 +752,8 @@ def _node_finalize_session(
     except Exception as exc:
         raise OrchestratorError(f"finalize_session failed: {exc}") from exc
 
-    # Fire-and-forget architectural report (daemon thread; never blocks DONE).
+    # Fire-and-forget codebase-brief regeneration (daemon thread; never blocks
+    # DONE). Rewrites CODEBASE.md from this project's active knowledge.
     if ctx.reporter is not None:
         ctx.reporter.schedule(
             session_id=session_id,

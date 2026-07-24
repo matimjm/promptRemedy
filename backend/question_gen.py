@@ -110,10 +110,56 @@ _OFF_TOPIC_WORD_RE = re.compile(
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 _ESCAPE_LABEL = "Not sure / varies"
+# A policy question is a value choice, not a fact to recall, so its opt-out is an
+# honest "no preference" rather than "don't know". Both still store as 'unknown'.
+_POLICY_ESCAPE_LABEL = "No preference"
 # Shared with the writer that stores it: memory._upsert_knowledge maps this
 # answer_tag to status 'unknown', which is what keeps a declined answer out of
 # the system prompt.
 _ESCAPE_TAG = KNOWLEDGE_UNKNOWN_TAG
+
+# A FACT stem must be settleable by observation. These reject the two things a
+# fact cannot be -- unrecorded intent/motive and speculation -- plus the loaded
+# adjectives that pre-load a verdict. "should"/"ought"/"going forward" belong to
+# a POLICY question, so they are forbidden in a FACT stem too. Deliberately does
+# NOT list "only"/"allowed"/"every": those occur in legitimate observable
+# questions ("is X the only entrypoint?").
+_INTENT_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"\bshould\b",
+        r"\bought\b",
+        r"\bgoing forward\b",
+        r"\bintend(?:ed|s)?\b",
+        r"\bintentional(?:ly)?\b",
+        r"\bmeant to\b",
+        r"\bon purpose\b",
+        r"\bby design\b",
+        r"\bsupposed to\b",
+        r"\bwaiting to be\b",
+        r"\bwhy (?:did|do|does|is|are|was|were)\b",
+        r"\bwould you\b",
+        r"\bhow likely\b",
+        r"\bin the future\b",
+        r"\bbloated\b",
+        r"\bgod[- ]?object\b",
+        r"\btoo (?:large|big|much|many)\b",
+        r"\bcleverly\b",
+    )
+)
+# A POLICY stem is an honest forward-looking value choice; it must read as one.
+_POLICY_MARKER_RE = re.compile(
+    r"\b(?:should|ought|going forward|be allowed|allow)\b", re.IGNORECASE
+)
+# Options may not smuggle test-taking cues.
+_AOTA_NOTA_RE = re.compile(
+    r"\b(?:all|none|both|any) of (?:the|these) (?:above|options)\b", re.IGNORECASE
+)
+_ABSOLUTE_OPTION_RE = re.compile(
+    r"\b(?:always|never|all|none|every)\b", re.IGNORECASE
+)
+_MAX_OPTION_LENGTH_RATIO = 2.5
+_MIN_RATIO_LABEL_CHARS = 8
 
 # Directories that hold tests, docs or assets rather than shipped code.
 _NON_CODE_DIRS: frozenset[str] = frozenset(
@@ -153,6 +199,10 @@ class DraftQuestion:
     origin: str = "generated"
     weight: float = 1.0
     rule_id: str = ""
+    # "fact" (settleable by observation now) or "policy" (an honest going-forward
+    # rule). Drives phrasing and validation only -- never persisted, so no DB
+    # migration and no change to the knowledge lifecycle.
+    kind: str = "fact"
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +315,17 @@ def _validate_draft(
     if _is_off_topic(prompt, tokens):
         raise QuestionSchemaError("off_topic")
 
+    # Answerability: a FACT must be settleable by observation (no intent/motive/
+    # prediction), a POLICY must read as an honest forward-looking rule.
+    kind = str(payload.get("kind") or "fact").strip().lower()
+    if kind not in ("fact", "policy"):
+        kind = "fact"
+    if kind == "fact":
+        if any(p.search(prompt) for p in _INTENT_PATTERNS):
+            raise QuestionSchemaError("fact_not_observable")
+    elif not _POLICY_MARKER_RE.search(prompt):
+        raise QuestionSchemaError("policy_not_normative")
+
     tag = str(payload.get("knowledge_tag") or "").strip().lower()
     if tag not in KNOWLEDGE_TAGS:
         raise QuestionSchemaError("bad_tag")
@@ -287,6 +348,10 @@ def _validate_draft(
             raise QuestionSchemaError("label_length")
         if _is_off_topic(label, tokens):
             raise QuestionSchemaError("off_topic")
+        if _AOTA_NOTA_RE.search(label):
+            raise QuestionSchemaError("aota_nota_option")
+        if kind == "fact" and _ABSOLUTE_OPTION_RE.search(label):
+            raise QuestionSchemaError("absolute_option")
         if not _ANSWER_TAG_RE.match(answer_tag):
             raise QuestionSchemaError("bad_answer_tag")
         key = label.casefold()
@@ -296,6 +361,14 @@ def _validate_draft(
         tags_seen.add(answer_tag)
         options.append(DraftOption(label=label, answer_tag=answer_tag))
 
+    # Option length must not be a giveaway (the correct answer is the long,
+    # qualified one). Only enforced once labels are long enough for the ratio to
+    # mean something, so short homogeneous sets like Yes/No are never rejected.
+    lengths = [len(o.label) for o in options]
+    if lengths and min(lengths) >= _MIN_RATIO_LABEL_CHARS:
+        if max(lengths) > min(lengths) * _MAX_OPTION_LENGTH_RATIO:
+            raise QuestionSchemaError("option_length_cue")
+
     if _is_near_duplicate(prompt, seen_prompts):
         raise QuestionSchemaError("duplicate_question")
 
@@ -304,8 +377,10 @@ def _validate_draft(
         why = why[: MAX_WHY_CHARS - 1].rstrip() + "…"
 
     # Always leave an honest escape hatch, but never as the only real answer.
+    # Policy gets "No preference"; a fact gets "Not sure / varies".
+    escape_label = _POLICY_ESCAPE_LABEL if kind == "policy" else _ESCAPE_LABEL
     if _ESCAPE_TAG not in tags_seen and len(options) < MAX_OPTIONS:
-        options.append(DraftOption(label=_ESCAPE_LABEL, answer_tag=_ESCAPE_TAG))
+        options.append(DraftOption(label=escape_label, answer_tag=_ESCAPE_TAG))
 
     return DraftQuestion(
         prompt=prompt,
@@ -315,6 +390,7 @@ def _validate_draft(
         options=tuple(options),
         origin="generated",
         weight=1.0,
+        kind=kind,
     )
 
 
@@ -374,10 +450,13 @@ def _mk(
     tag: str,
     why: str,
     options: Sequence[tuple[str, str]],
+    *,
+    kind: str = "fact",
 ) -> DraftQuestion:
     opts = [DraftOption(label=lbl[:MAX_LABEL_CHARS], answer_tag=t) for lbl, t in options]
+    escape_label = _POLICY_ESCAPE_LABEL if kind == "policy" else _ESCAPE_LABEL
     if not any(o.answer_tag == _ESCAPE_TAG for o in opts):
-        opts.append(DraftOption(label=_ESCAPE_LABEL, answer_tag=_ESCAPE_TAG))
+        opts.append(DraftOption(label=escape_label, answer_tag=_ESCAPE_TAG))
     return DraftQuestion(
         prompt=prompt[:MAX_PROMPT_CHARS],
         knowledge_tag=tag,
@@ -387,6 +466,7 @@ def _mk(
         origin="derived",
         weight=0.5,
         rule_id=rule_id,
+        kind=kind,
     )
 
 
@@ -404,7 +484,8 @@ def derive_fallback_questions(
     if sketch.is_empty():
         return []
 
-    # Layering and ownership questions are only interesting between code
+    ws = sketch.workspace
+    # Layering/ownership questions are only interesting between code
     # directories: "may tests/ import backend/" answers itself.
     source_dirs = [
         (name, count)
@@ -412,110 +493,127 @@ def derive_fallback_questions(
         if name not in (".",) and count > 0 and name.lower() not in _NON_CODE_DIRS
     ]
     config_names = [rel for rel, _ in sketch.config_files]
+    architecture = sketch.facet("architecture")
+    entry_facet = sketch.facet("entrypoints")
+    risk = sketch.facet("risk_domain")
+    # Run markers the sketch already derived ("pyproject.toml declares pytest
+    # configuration"), so we can name a real mechanism instead of guessing.
+    run_labels = list(entry_facet.evidence) if entry_facet is not None else []
     candidates: list[DraftQuestion] = []
 
-    # D1 -- how a change is verified.
-    test_dirs = sorted({p.split("/", 1)[0] for p in sketch.tree if p.startswith(("tests/", "test/"))})
-    runner_cfg = next(
-        (c for c in config_names if c in ("pytest.ini", "tox.ini", "pyproject.toml", "package.json")),
-        None,
+    # D1 -- FACT: which command actually runs the tests. Options come from the
+    # mechanisms the sketch detected, so each names a file the owner can open.
+    test_dirs = sorted(
+        {p.split("/", 1)[0] for p in sketch.tree if p.startswith(("tests/", "test/"))}
     )
-    if test_dirs or runner_cfg:
-        where = test_dirs[0] if test_dirs else (runner_cfg or "the project")
-        opts = []
-        if test_dirs:
-            opts.append((f"Full {test_dirs[0]}/ suite", "full_suite"))
-            opts.append(("Only the tests covering my change", "targeted_subset"))
-        if any(c in ("Makefile", "justfile") for c in config_names):
-            opts.append(("A make/just target", "make_target"))
-        opts.append(("Manual check only", "manual_only"))
+    run_opts: list[tuple[str, str]] = []
+    if "pyproject.toml" in config_names and any("pytest" in ln for ln in run_labels):
+        run_opts.append(("pytest, configured in pyproject.toml", "pytest_pyproject"))
+    if any(c in ("Makefile", "justfile") for c in config_names):
+        run_opts.append(("A make or just target", "make_target"))
+    if "package.json" in config_names and any("npm scripts" in ln for ln in run_labels):
+        run_opts.append(("npm test, from package.json", "npm_test"))
+    if test_dirs:
+        run_opts.append((f"Run the {test_dirs[0]}/ suite directly", "test_dir"))
+    if len(run_opts) >= 2:
+        if "pyproject.toml" in config_names and any("pytest" in ln for ln in run_labels):
+            where = "pyproject.toml"
+        elif any(c in ("Makefile", "justfile") for c in config_names):
+            where = next(c for c in config_names if c in ("Makefile", "justfile"))
+        elif "package.json" in config_names:
+            where = "package.json"
+        else:
+            where = config_names[0] if config_names else "the config"
         candidates.append(
             _mk(
                 "d1_test",
-                f"Before a change ships in {sketch.workspace}, what has to pass in {where}?",
+                f"In {ws}, which command actually runs the test suite?",
                 "run_test",
-                "Sets the verification bar an assistant must meet before calling work done.",
-                opts,
+                f"Open {where} or run it to confirm; sets the bar before work is called done.",
+                run_opts[:4],
             )
         )
 
-    # D2 -- the supported way in.
+    # D2 -- FACT: is the detected entrypoint the file that starts the app?
     if sketch.entrypoints:
         entry = sketch.entrypoints[0]
         candidates.append(
             _mk(
                 "d2_entry",
-                f"Is {entry} the only supported way to start {sketch.workspace}?",
+                f"In {ws}, is {entry} the file that starts the app?",
                 "run_test",
-                "Stops an assistant inventing a second launch path.",
+                f"Open {entry} to check; stops an assistant inventing a second launch path.",
                 [
-                    ("Yes, it is the single entrypoint", "single_entrypoint"),
-                    ("No, other entrypoints are supported", "multiple_entrypoints"),
-                    ("It is a library; there is no app entrypoint", "library_only"),
+                    ("Yes, it is the entry point", "entry_confirmed"),
+                    ("No, another file starts it", "entry_other"),
+                    ("It is a library, not an app", "library_only"),
                 ],
             )
         )
 
-    # D3 -- layering intent between the two biggest directories.
+    # D3 -- FACT (flagship): an observable import edge between the two biggest
+    # code dirs. The engineer settles it with one grep; the model can too.
     if len(source_dirs) >= 2:
         a, b = source_dirs[0][0], source_dirs[1][0]
         candidates.append(
             _mk(
                 "d3_layer",
-                f"Is {a}/ allowed to import from {b}/ in {sketch.workspace}?",
+                f"In {ws}, does any module under {a}/ import from {b}/ today?",
                 "architecture",
-                "Decides where new code belongs instead of guessing the layering.",
+                f"Grep {a}/ for 'import {b}'; decides where new code may live.",
                 [
-                    (f"Yes, {a}/ may depend on {b}/", "a_to_b"),
-                    (f"No, only {b}/ may depend on {a}/", "b_to_a"),
-                    ("Neither direction; they are independent", "independent"),
+                    ("Yes, it imports it", "imports_present"),
+                    ("No, it does not", "imports_absent"),
+                    ("Only through a shared layer", "imports_indirect"),
                 ],
             )
         )
 
-    # D4 -- which config is authoritative.
-    if len(config_names) >= 2:
-        cfg_a, cfg_b = config_names[0], config_names[1]
+    # D4 -- FACT: what CI actually runs (only when a workflow exists).
+    ci_files = sorted(
+        p
+        for p in sketch.tree
+        if p.startswith(".github/workflows/") and p.endswith((".yml", ".yaml"))
+    )
+    if ci_files:
+        ci = ci_files[0]
         candidates.append(
             _mk(
-                "d4_config",
-                f"Which file is authoritative for {sketch.workspace}: {cfg_a} or {cfg_b}?",
+                "d4_ci",
+                f"In {ws}, does {ci} run the test suite on every push?",
                 "conventions",
-                "Prevents edits landing in the file the project does not read.",
+                f"Open {ci}; tells an assistant whether CI will catch a break.",
                 [
-                    (cfg_a, "first_config"),
-                    (cfg_b, "second_config"),
-                    ("Both, kept in sync deliberately", "both_synced"),
+                    ("Yes, it runs the tests", "ci_runs_tests"),
+                    ("No, it does something else", "ci_other"),
+                    ("Only on tags or releases", "ci_partial"),
                 ],
             )
         )
 
-    # D5 -- the outsized module.
-    architecture = sketch.facet("architecture")
+    # D5 -- FACT: confirm the largest source module (self-verifiable by size).
     biggest = None
     if architecture is not None:
         for line in architecture.evidence:
             match = re.match(r"largest module: (\S+) \((\d+) KB\)", line)
-            if match and int(match.group(2)) >= 20:
+            if match and Path(match.group(1)).suffix.lower() in _CODE_SUFFIXES:
                 biggest = match.group(1)
                 break
     if biggest:
         candidates.append(
             _mk(
-                "d5_hot",
-                f"Is {biggest} intentionally large, or is it waiting to be split?",
+                "d5_big",
+                f"In {ws}, is {biggest} the largest source file?",
                 "architecture",
-                "Tells an assistant whether to extend the file or carve it up.",
+                f"Sort {ws} by file size to confirm; flags the module most work touches.",
                 [
-                    ("Intentional; keep it cohesive", "intentional"),
-                    ("It should be split when touched", "pending_split"),
-                    ("Split only if a change gets large", "split_if_needed"),
+                    ("Yes, it is the biggest", "biggest_confirmed"),
+                    ("No, another file is bigger", "biggest_other"),
                 ],
             )
         )
 
-    # D6 -- sensitive surface.
-    risk = sketch.facet("risk_domain")
+    # D6 -- POLICY: an honest going-forward rule for a real sensitive path.
     risky_path = None
     if risk is not None:
         for line in risk.evidence:
@@ -531,18 +629,20 @@ def derive_fallback_questions(
         candidates.append(
             _mk(
                 "d6_risk",
-                f"Does a change under {risky_path} need review beyond the usual?",
+                f"Going forward, should changes under {risky_path} get extra review?",
                 "risk",
-                "Flags where an assistant must stop and ask rather than edit freely.",
+                f"Flags where an assistant should stop and ask before editing {risky_path}.",
                 [
-                    ("Always; treat it as sensitive", "always_review"),
-                    ("Only when behaviour or schema changes", "conditional_review"),
-                    ("No, it is ordinary code", "no_special_review"),
+                    ("Yes, always flag it", "review_always"),
+                    ("Only on behaviour or schema change", "review_conditional"),
+                    ("No, treat it as ordinary code", "review_none"),
                 ],
+                kind="policy",
             )
         )
 
-    # D7 -- domain vocabulary from the docs.
+    # D7 -- FACT: what a domain term from the docs actually refers to. Keeps the
+    # quoted-term shape that exercises the XML-escape path in prompt assembly.
     heading_terms: list[str] = []
     if risk is not None:
         for line in risk.evidence:
@@ -555,31 +655,31 @@ def derive_fallback_questions(
         candidates.append(
             _mk(
                 "d7_domain",
-                f'In {sketch.workspace}, is "{term}" a component, a process, or a convention?',
+                f'In {ws}, does the docs term "{term}" name code or a process?',
                 "domain",
-                "Fixes a domain word an assistant would otherwise use loosely.",
+                f'Search {ws} for "{term}"; fixes a domain word an assistant would use loosely.',
                 [
-                    ("A concrete component in the code", "component"),
-                    ("A process or workflow", "process"),
-                    ("A convention or rule we follow", "convention"),
+                    ("A concrete component in the code", "term_component"),
+                    ("A process or workflow", "term_process"),
+                    ("A convention or rule", "term_convention"),
                 ],
             )
         )
 
-    # D8 -- ownership of the largest directory.
+    # D8 -- POLICY: the going-forward rule for a failing test after a change.
     if source_dirs:
-        owner_dir = source_dirs[0][0]
         candidates.append(
             _mk(
-                "d8_own",
-                f"When {owner_dir}/ and its tests disagree in {sketch.workspace}, which wins?",
+                "d8_fail",
+                f"Going forward, when a test fails after a change in {ws}, what should happen first?",
                 "ownership",
-                "Says whether tests encode intent or merely describe today's behaviour.",
+                "Says whether tests encode intent or just describe today's behaviour.",
                 [
-                    ("The tests; they encode intent", "tests_authoritative"),
-                    ("The code; tests get updated", "code_authoritative"),
-                    ("Depends; raise it rather than pick", "escalate"),
+                    ("Fix the code so the test passes", "fix_code"),
+                    ("Update the test to match the code", "fix_test"),
+                    ("Stop and ask before choosing", "ask_first"),
                 ],
+                kind="policy",
             )
         )
 

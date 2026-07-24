@@ -69,6 +69,13 @@ MAX_SKETCH_CHARS = 24_000
 MAX_FACET_LINES = 24
 MAX_FACET_LINE_CHARS = 120
 
+# Import-edge scan bounds. Source heads are read locally to derive observable
+# "dir a/ imports dir b/" layering facts; only the boolean edge leaves this
+# module, never a line from a file, so the egress invariant still holds.
+MAX_IMPORT_SCAN_FILES = 200
+MAX_IMPORT_HEAD_BYTES = 4_096
+MAX_IMPORT_DIRS = 3
+
 DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset(
     {
         ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
@@ -139,6 +146,15 @@ RUN_CONFIG_MARKERS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^addopts"), "pytest default options"),
     (re.compile(r"^\"?scripts\"?\s*[:=]"), "npm scripts"),
 )
+
+# Source suffixes whose import statements we scan to derive layering edges.
+_IMPORT_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".js", ".ts", ".tsx", ".jsx"}
+)
+# Python `import x` / `from x import ...`; only the leading dotted path matters.
+_PY_IMPORT_RE = re.compile(r"^[ \t]*(?:from|import)[ \t]+([.\w]+)", re.MULTILINE)
+# JS/TS `from '…'`, `require('…')`, `import('…')` -- the quoted specifier only.
+_JS_IMPORT_RE = re.compile(r"""(?:from|require\(|import\()\s*['"]([^'"]+)['"]""")
 
 FACET_ORDER: tuple[str, ...] = (
     "entrypoints",
@@ -240,6 +256,68 @@ def _read_head(path: Path, limit: int) -> str:
     except (OSError, UnicodeDecodeError):
         return ""
     return _cap(text, limit)
+
+
+def _imported_segments(text: str, *, is_python: bool) -> set[str]:
+    """Lowercased top-level module segments referenced by import statements.
+
+    Only the derived edge (dir -> dir, present/absent) built from this ever
+    leaves the machine; the raw import line does not, so this stays inside the
+    egress invariant.
+    """
+    segments: set[str] = set()
+    if is_python:
+        for match in _PY_IMPORT_RE.finditer(text):
+            module = match.group(1).lstrip(".")
+            if module:
+                segments.add(module.split(".", 1)[0].lower())
+    else:
+        for match in _JS_IMPORT_RE.finditer(text):
+            for part in re.split(r"[\\/]+", match.group(1)):
+                part = part.strip("@. ").lower()
+                if part:
+                    segments.add(part)
+    return segments
+
+
+def _import_edges(
+    root: Path,
+    files: Sequence[tuple[str, int]],
+    source_dirs: Sequence[str],
+) -> list[tuple[str, str, bool]]:
+    """Observable ``dir -> dir`` import edges among the top source directories.
+
+    Each source head is read locally to decide the edge; only the boolean edge
+    is returned, never a line from the file. ``present`` means at least one
+    module under ``a/`` imports the package or path ``b``.
+    """
+    dirs = list(dict.fromkeys(source_dirs))[:MAX_IMPORT_DIRS]
+    if len(dirs) < 2:
+        return []
+    dir_set = {name.lower() for name in dirs}
+    imported: dict[str, set[str]] = {name: set() for name in dirs}
+    scanned = 0
+    for rel, _size in files:
+        if scanned >= MAX_IMPORT_SCAN_FILES:
+            break
+        if "/" not in rel:
+            continue
+        top = rel.split("/", 1)[0]
+        if top not in imported:
+            continue
+        if Path(rel).suffix.lower() not in _IMPORT_SUFFIXES:
+            continue
+        head = _read_head(root / rel, MAX_IMPORT_HEAD_BYTES)
+        if not head:
+            continue
+        scanned += 1
+        imported[top] |= _imported_segments(head, is_python=rel.endswith(".py")) & dir_set
+    edges: list[tuple[str, str, bool]] = []
+    for a in dirs:
+        for b in dirs:
+            if a != b:
+                edges.append((a, b, b.lower() in imported[a]))
+    return edges
 
 
 @dataclass(frozen=True)
@@ -474,14 +552,19 @@ def _build_facets(
     if not ep_lines:
         ep_lines = [f"no entrypoint or test config detected among {len(files)} files"]
 
-    # -- architecture: layout and weight --------------------------------------
-    arch_lines = [f"directory {name}/ holds {count} files" for name, count in top_dirs[:8]]
-    for rel, size in by_size[:10]:
+    # -- architecture: layout, weight, and observable layering ----------------
+    arch_lines = [f"directory {name}/ holds {count} files" for name, count in top_dirs[:6]]
+    edge_dirs = [name for name, count in top_dirs if name != "." and count > 0]
+    for a, b, present in _import_edges(root, files, edge_dirs):
+        arch_lines.append(
+            f"import edge: {a}/ -> {b}/ ({'present' if present else 'absent'})"
+        )
+    for rel, size in by_size[:6]:
         arch_lines.append(f"largest module: {rel} ({size // 1024} KB)")
     packages = sorted(
         {rel.rsplit("/", 1)[0] for rel, _ in files if rel.endswith("__init__.py") and "/" in rel}
     )
-    for pkg in packages[:4]:
+    for pkg in packages[:3]:
         arch_lines.append(f"python package: {pkg}/")
 
     # -- conventions: which configuration exists, never what it says ----------

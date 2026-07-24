@@ -143,7 +143,7 @@ ApplicationWindow {
         }
 
         function onProfileSnapshotCreated(version) {
-            toast.show("profile v" + version + " saved", Theme.ink)
+            toast.show("Codebase brief updated", Theme.ink)
         }
         function onKeyInvalid(provider, reason) {
             toast.show(provider + ": " + reason, Theme.bad)

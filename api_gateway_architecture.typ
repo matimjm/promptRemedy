@@ -533,7 +533,7 @@ The same numbers close the loop with the settings system. Before any network I/O
 budget gate sums the current month's `cost_usd` and the day's *priced* tokens from
 `gateway_attempts` and compares them against `monthly_cost_ceiling` and
 `daily_token_budget`, both read from `app_settings` where the Settings tab writes
-them (the profile snapshot mirrors them so a report can show what was in force).
+them (the profile snapshot mirrors them so prompt assembly and routing see the same ceilings).
 A request that would breach the ceiling is not sent in degraded form — deployments
 that would bill are simply removed from the eligible list, and if nothing remains the
 request ends as `budget_blocked` without touching the network. Because

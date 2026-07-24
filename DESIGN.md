@@ -40,7 +40,7 @@ ApplicationWindow (overlay)
               │     └── parts/SettingsView  (workspace analysis, routing
               │                              profile, free + paid keys,
               │                              spend ceilings)
-              └── parts/Toast          (profileSnapshotCreated / key events)
+              └── parts/Toast          (brief-updated / key events)
 ```
 
 | Component | Role |
@@ -148,7 +148,7 @@ printed `"1. "` prefixes with no shortcut behind them.
 | `WAITING` | `run` — indeterminate sweep |
 | `ASKING` | `question` (driven by the question payload, not the phase) |
 | `CAPTURING` | Accent pulse on the card border |
-| `AGGREGATING` / `SNAPSHOT` | `run`; toast (`profile vN saved`) |
+| `AGGREGATING` / `SNAPSHOT` | `run`; toast (`Codebase brief updated`) |
 | `DONE` | `done` — terminal ring colour; hides to tray after 2.5s |
 
 ## Bridge contract
@@ -161,8 +161,9 @@ printed `"1. "` prefixes with no shortcut behind them.
 | `runStatusChanged(status)` | `statusView.runState` |
 | `sessionPhaseChanged(phase)` | bindings re-evaluate |
 | `prepStatusChanged(text, ready)` | queued onto the GUI thread → `prepStatus` |
-| `profileSnapshotCreated(version)` | toast |
+| `profileSnapshotCreated(version)` | toast (`Codebase brief updated`); the int version stays internal |
 | `keyInvalid(scope, reason)` | toast; `scope` is a provider, `budget`, or `workspace` |
+| `keyStored(provider)` | toast (`<provider>: key saved`) |
 | `panelRequested(mode)` / `panelHidden` | tray → window control |
 
 `prepStatus` is a separate channel on purpose: `_run_graph` rewrites phase and run
@@ -251,10 +252,19 @@ Two rules keep it there, both learned from measurement rather than assumed:
    Layering rasterises the card and re-runs the blur every frame its contents
    change, so any animation inside the card paid for a full-window blur pass.
 
-## Session report log
+## Codebase brief
 
-After each wait session concludes, `ReportGenerator` appends one Markdown entry
-to a single rolling file, **`session_reports.md`** at the repo root. Each entry
-leads with the questions asked and the codebase knowledge gained, followed by
-routing config, gateway attempts, the digest, and the profile JSON. No Typst or
-PDF is produced — the report is a plain `.md` the user opens in any editor.
+After each wait session concludes, `ReportGenerator` **regenerates** a single
+Markdown file, **`CODEBASE.md`** at the repo root, from the project's confirmed
+codebase facts (`project_knowledge`, status `active`). It is a *view* of the
+database, not a log: the whole file is rewritten each time, grouped by knowledge
+tag, so it never grows a per-session diary and never duplicates knowledge.
+
+It deliberately carries **only** codebase knowledge — never routing, budgets,
+providers, gateway attempts, digests, the profile JSON, or session identity — so
+it is safe to commit as LLM context for this repository, and is **tracked in
+git** (unlike the old local `session_reports.md` log it replaces). Declined
+(`unknown`), superseded and decayed (`stale`) facts are omitted, matching what
+prompt assembly injects. The `profileSnapshotCreated` toast reads
+`Codebase brief updated`; the profile snapshot itself remains an internal
+routing-versioning mechanism and is no longer surfaced in Markdown.
