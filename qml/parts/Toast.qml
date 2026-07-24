@@ -1,7 +1,7 @@
 import QtQuick
 import AppTheme 1.0
 
-/* Transient confirmation: key stored, profile snapshot, validation error. */
+/* Transient confirmation: key stored, codebase brief updated, validation error. */
 Rectangle {
     id: root
 

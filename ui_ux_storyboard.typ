@@ -21,7 +21,7 @@
   it,
 )
 
-// Fluent-dark-inspired palette, so the component-tree figures read like the
+// Remedy dark palette, so the component-tree figures read like the
 // dark UI they describe.
 // Mirrors qml/AppTheme/Theme.qml exactly. Change both together.
 #let ui-bg = rgb("#131316")       // the card fill
@@ -159,7 +159,7 @@ backdrop was removed. The card now paints a solid fill a step lighter than the d
 with a crisp border and reads unmistakably as a focused surface on every platform.
 Color stays sparing and semantic: layer
 fills a step lighter than the base for the title bar, cards and chips; recessed wells
-a step darker; text in Fluent's primary/secondary ramp (Segoe UI Variable, with
+a step darker; text on Remedy's three-step ink ramp (Segoe UI Variable, with
 Cascadia Mono reserved for values, units, hashes and identifiers). One accent —
 `#5AC8E8`, carrying dark ink on filled controls — is reserved
 for *interactive state*: the selected MCQ option and its keycap,
@@ -215,7 +215,7 @@ the session. Both paths are now regression-tested in
     inset: (x: 10pt, y: 10pt),
     dg-rect(
       header: text(fill: ui-ink, weight: "bold", size: 8.5pt)[
-        `Rectangle #surface` — 12 px radius · opaque fill `#26262b` · crisp border · GPU scene graph],
+        `Rectangle #surface` — 14 px radius · opaque fill `#131316` · crisp border · GPU scene graph],
       header-fill: ui-well,
       fill: ui-bg,
       stroke: 0.8pt + ui-border,
@@ -243,29 +243,26 @@ the session. Both paths are now regression-tested in
         ),
         dg-rect(
           header: text(fill: ui-muted, size: 8pt, weight: "bold")[
-            center — `TabBar` + `StackLayout` · `currentIndex` bound · one panel visible at a time],
+            center — `StackLayout` · exactly one view · DERIVED from phase + live question · no `TabBar`],
           header-fill: ui-well,
           fill: ui-panel,
           stroke: 0.5pt + ui-border,
           dg-col(
             gap: 0.55em,
-            align-items: "center",
-            dg-row(
-              gap: 0.3em,
-              dg-rect(
-                text(fill: ui-on-accent, size: 8.5pt)[Questions #linebreak() #ui-note-accent[TabButton · selected]],
-                fill: ui-accent,
-                stroke: 0.5pt + ui-accent,
-              ),
-              ui-node([Run #linebreak() #ui-note[TabButton]]),
-              ui-node([Settings #linebreak() #ui-note[TabButton]]),
-            ),
+            align-items: "stretch",
+            text(fill: ui-muted, size: 7.5pt, style: "italic")[
+              `settingsMode` → settings · live question → question · `PREPARING` → prep ·
+              `DONE` → done · otherwise → run],
             dg-row(
               gap: 0.6em,
               align-items: "start",
-              ui-node([MCQ panel #linebreak() #ui-note[§ 3.2]]),
-              ui-node([Run monitor #linebreak() #ui-note[§ 3.3]]),
-              ui-node([Settings panel #linebreak() #ui-note[§ 3.4]]),
+              dg-rect(
+                text(fill: ui-on-accent, size: 8.5pt)[QuestionView #linebreak() #ui-note-accent[active — a live question outranks all · § 3.2]],
+                fill: ui-accent,
+                stroke: 0.5pt + ui-accent,
+              ),
+              ui-node([StatusView #linebreak() #ui-note[prep / run / done · §§ 3.1, 3.3]]),
+              ui-node([SettingsView #linebreak() #ui-note[§ 3.4]]),
             ),
           ),
         ),
@@ -280,7 +277,6 @@ the session. Both paths are now regression-tested in
             align-items: "center",
             ui-node([phase `Label` "ASKING" #linebreak() #ui-note[text: bridge.sessionPhase]]),
             text(fill: ui-muted, size: 8pt)[#sym.arrow.l spacer #sym.arrow.r],
-            ui-chip([profile v7]),
             ui-chip([session `0197f…`]),
           ),
         ),
@@ -288,7 +284,8 @@ the session. Both paths are now regression-tested in
     ),
   ),
   caption: [Overlay shell component tree. The surface `Rectangle` owns all chrome;
-    the three bands are permanent, and the content band swaps on one bound index.],
+    the three bands are permanent, and the content band shows exactly one view
+    *derived* from the session phase and the live question — no `TabBar`, no bound index.],
   kind: "diagram",
   supplement: [Figure],
 )
@@ -299,8 +296,8 @@ the session. Both paths are now regression-tested in
 
 Before any question exists, the session has to read the repository. That work runs on a
 daemon thread the instant a wait ignites, and the overlay's job is to be honest about
-it rather than to show a spinner with no subject. The `PREPARING` phase selects the Run
-tab, and a dedicated `prepStatus` string — narrating "Reading the workspace…",
+it rather than to show a spinner with no subject. The `PREPARING` phase resolves to
+the prep view, and a dedicated `prepStatus` string — narrating "Reading the workspace…",
 "Preparing questions about promptRemedy…", "Analysing promptRemedy… 3 ready" — sits
 under the run label:
 
@@ -320,8 +317,8 @@ with `stream_mode: "values"` and rewrites both `sessionPhase` and `runStatusText
 prep worker emits `prepStatusChanged` and a queued slot performs the property write, so
 QML only ever reads state mutated on the GUI thread.
 
-The same string doubles as the Questions tab's placeholder, which is what the engineer
-sees first: instead of a bare "Waiting for a question…", the card explains that the
+The same string is what the engineer sees first while a question is still forming:
+instead of a bare "Waiting for a question…", the card explains that the
 workspace is being read, and — when workspace analysis has not been turned on, when
 there is no API key, or when the network policy is LOCKDOWN — says exactly that while
 still going on to ask locally-derived questions. Degradation is visible, never silent.
@@ -337,9 +334,9 @@ card that never appeared.
 
 The upgrade lane describes the engineer's repository to a third-party endpoint, so
 it does not run until they have said it may. Before the first decision, a card sits
-above the `TabBar` — above, not inside, because the `PREPARING` phase selects the Run
-tab and the engineer deserves to know why *this* session's questions are the plain
-ones regardless of which tab they are looking at. It is deliberately not modal: it
+above the content stage — above, not inside the `StackLayout`, because the engineer
+deserves to know why *this* session's questions are the plain ones regardless of
+which view is on screen. It is deliberately not modal: it
 must never compete with a live question for the click.
 
 The card names what would leave in plain words — the folder name; file and folder
@@ -350,7 +347,7 @@ absolute paths. Two buttons, *Share extracts* and *Keep it local*. Either one re
 a decision and retires the card; there is no "ask me later", because the undecided
 state exists only before the first click.
 
-The same control lives permanently at the top of the Settings tab as a `Switch`, and
+The same control lives permanently at the top of the SettingsView as a `Switch`, and
 it is written with one unusual line:
 
 ```qml
@@ -369,7 +366,7 @@ is shared. For a privacy control an optimistic UI is not a convenience, it is a 
 == Categorical MCQ Panel
 
 Categorical constraints arrive one question at a time, each rendered as a single
-card — a `Frame` on Fluent's layer fill with an 8 px radius — that fills the content
+card — a `Frame` on Remedy's raised layer fill with an 8 px radius — that fills the content
 band. Presenting one card rather than a form keeps each interruption answerable in
 under five seconds, which is the entire premise of the app. The card header carries
 the question prompt, a small category chip and the question's `why_this_matters`
@@ -478,8 +475,10 @@ The run monitor answers the only question the engineer truly cares about — *is
 prompt done?* — and it answers it from across the room. Its centerpiece is a progress
 ring driven by QML's state machine: the component declares three `State`s keyed
 directly to the bridge's run status, and `Transition`s animate the ring between them.
-While the status is `running` the ring is a `BusyIndicator` — FluentWinUI3 renders it
-as the familiar indeterminate Fluent ring in accent blue. The terminal states swap in
+While the status is `running` the ring is a hand-drawn `Shape` — a 90° accent-stroked
+arc (`PathAngleArc`) over a full track ring, spun by an infinite `RotationAnimation`
+into an indeterminate sweep (Remedy ships no `BusyIndicator`, and gating the animation
+on `visible` keeps a settled card at zero wakeups). The terminal states swap in
 a full `Shape` ring — an arc `ShapePath` stroked green for `succeeded`, red for
 `failed` or `cancelled` — with the swap itself eased by an opacity `Transition`, so
 the moment of completion reads as one smooth snap rather than a widget change.
@@ -509,19 +508,19 @@ property on it is a binding on bridge signals, and it invokes nothing.
           gap: 0.4em,
           align-items: "center",
           ui-ring(sym.arrow.ccw, [running], color: ui-accent),
-          ui-note[`running` — `BusyIndicator`, indeterminate],
+          ui-note[`running` — `Shape` sweep, indeterminate],
         ),
         dg-col(
           gap: 0.4em,
           align-items: "center",
           ui-ring(sym.checkmark, [done], color: ui-success),
-          ui-note[`succeeded` — `Shape` ring · `#6ccb5f`],
+          ui-note[`succeeded` — `Shape` ring · `#63C68A`],
         ),
         dg-col(
           gap: 0.4em,
           align-items: "center",
           ui-ring(sym.times, [failed], color: ui-danger),
-          ui-note[`failed` / `cancelled` — `Shape` ring · `#ff99a4`],
+          ui-note[`failed` / `cancelled` — `Shape` ring · `#E0708A`],
         ),
       ),
       ui-node([status `Label` — "Refactoring the auth module…" #h(4pt) #ui-note[text: bridge.runStatusText]]),

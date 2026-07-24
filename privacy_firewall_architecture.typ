@@ -521,7 +521,7 @@ Secret Repo project is open raises a confirmation dialog naming the project — 
 deliberate click to protect, two to unprotect.
 
 The visual language makes the mode impossible to miss without redesigning the app.
-In the FluentWinUI3 dark theme, engaging lockdown swaps the accent color from the
+In the Remedy dark theme, engaging lockdown swaps the accent color from the
 application default to a dedicated incognito violet across every accent-tinted
 control — toggle, progress rings, selection highlights — and pins a persistent
 "SECRET REPO — NO EGRESS" badge beside the window title, under which a one-pixel
